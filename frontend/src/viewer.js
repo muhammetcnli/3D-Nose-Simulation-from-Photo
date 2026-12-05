@@ -367,10 +367,15 @@ export class Viewer {
     r.setPixelRatio(1);
     r.setSize(w, h, false);
     this._setAspect(w / h);
+    // Dar döşemede baş kadraja sığsın: derinlikte başın gerçek ortası (head_center yüzün önünde kalabilir),
+    // kamera biraz daha uzakta. Alt görünüm yine burun ucuna bakar.
+    const bb = new THREE.Box3().setFromBufferAttribute(this.baseMesh.geometry.attributes.position);
+    const hc = this.animator.targets.default;
+    const tileTarget = new THREE.Vector3(hc.x, hc.y, (bb.min.z + bb.max.z) / 2);
     const out = {};
     for (const id of viewIds) {
-      const target = this.animator.targets[id] || this.animator.targets.default;
-      const d = this.animator.distances[id] ?? VIEW_DISTANCE;
+      const target = id === "bottom" ? (this.animator.targets.bottom || tileTarget) : tileTarget;
+      const d = id === "bottom" ? (this.animator.distances.bottom ?? VIEW_DISTANCE) : VIEW_DISTANCE * 1.15;
       cam.position.copy(target).add(viewOffset(id, d));
       cam.lookAt(target);
       cam.updateMatrixWorld();
