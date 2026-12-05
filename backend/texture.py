@@ -1,0 +1,238 @@
+"""Kisinin kendi fotograflarindan UV doku (v1: agirlikli ortalama).
+
+Adimlar (texel basina):
+  1. 3D konum ve normal (UV rasterinden, kisinin mesh'i uzerinde)
+  2. her goruse izdusum ve bilineer ornekleme
+  3. gorunurluk: kameradan texel'e isin, once baska yuzeye carpiyorsa o goruste gorunmez
+  4. agirlik = max(0, cos(normal, bakis))^3 x yuz maskesi (15 px asindirilmis + yumusatilmis)
+  5. agirlikli ortalama; gorulmeyen yerler ortalama tene yumusak gecer
+  6. UV adalari arasi bosluk push-pull ile doldurulur (bilineer filtrede dikis izi olmasin)
+
+Kullanim:
+  python -m backend.texture out/<kisi>      fit.npz'den doku + debug gorselleri
+  python -m backend.texture --selftest      sentetik goruslerle dogruluk testi (fit gerektirmez)
+"""
+from __future__ import annotations
+
+import argparse
+import time
+from pathlib import Path
+
+import cv2
+import numpy as np
+import open3d as o3d
+
+from backend import config, render
+from backend.imio import imread, imwrite
+
+POW = 3.0             # cos ussu
+MASK_ERODE = 15       # px (1600 px'lik goruntude)
+MASK_BLUR = 15        # px
+VIS_TOL = 1e-3        # m: isinin carptigi mesafe texel'e bu kadar yakinsa gorunur
+PRIOR = 1e-3          # gorulmeyen texel'lerde ortalama tene cekme gucu
+
+
+# ----------------------------------------------------------------------------- yardimcilar
+
+def load_fit(fit_dir: Path) -> dict:
+    """fit.npz + goruntu ve maskeler (RGB, float maske 0..1)."""
+    d = np.load(Path(fit_dir) / "fit.npz", allow_pickle=False)
+    fit = {k: d[k] for k in d.files}
+    root = config.ROOT
+
+    def resolve(p: str) -> Path:
+        p = Path(str(p))
+        return p if p.is_absolute() else root / p
+    fit["images"] = [cv2.cvtColor(imread(resolve(p)), cv2.COLOR_BGR2RGB) for p in fit["image_paths"]]
+    fit["masks"] = [imread(resolve(p), cv2.IMREAD_GRAYSCALE) for p in fit["face_masks"]]
+    return fit
+
+
+def vertex_normals(v: np.ndarray, f: np.ndarray) -> np.ndarray:
+    fn = np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]])        # alan agirlikli
+    vn = np.zeros_like(v)
+    for k in range(3):
+        np.add.at(vn, f[:, k], fn)
+    return vn / np.maximum(np.linalg.norm(vn, axis=1, keepdims=True), 1e-12)
+
+
+def soft_mask(mask: np.ndarray) -> np.ndarray:
+    """0/255 maske -> asindirilmis ve yumusatilmis 0..1."""
+    m = (mask > 127).astype(np.uint8)
+    m = cv2.erode(m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * MASK_ERODE + 1,) * 2))
+    k = 2 * MASK_BLUR + 1
+    return cv2.GaussianBlur(m.astype(np.float32), (k, k), MASK_BLUR / 2.0)
+
+
+def push_pull(img: np.ndarray, known: np.ndarray) -> np.ndarray:
+    """Bilinmeyen piksellere en yakin bilinen renklerin yumusak uzantisini yazar (piramit)."""
+    levels_c, levels_w = [img * known[..., None]], [known.astype(np.float32)]
+    while levels_w[-1].shape[0] > 1:
+        c, w = levels_c[-1], levels_w[-1]
+        h, wd = w.shape[0] // 2, w.shape[1] // 2
+        cs = c.reshape(h, 2, wd, 2, -1).sum((1, 3))
+        ws = w.reshape(h, 2, wd, 2).sum((1, 3))
+        levels_c.append(cs / np.maximum(ws, 1e-8)[..., None] * np.minimum(ws, 1.0)[..., None])
+        levels_w.append(np.minimum(ws, 1.0))
+    col = levels_c[-1] / np.maximum(levels_w[-1], 1e-8)[..., None]
+    for c, w in zip(reversed(levels_c[:-1]), reversed(levels_w[:-1])):
+        up = np.repeat(np.repeat(col, 2, 0), 2, 1)
+        col = c + (1.0 - w)[..., None] * up                   # c zaten w ile carpilmis
+    out = img.copy()
+    out[~known] = col[~known]
+    return out
+
+
+# ----------------------------------------------------------------------------- bake
+
+def bake(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict], debug: bool = True) -> tuple[np.ndarray, dict]:
+    """Doku uret. verts (5023,3) kisinin mesh'i, faces FLAME ucgenleri (UV ucgen sirasi ile ayni).
+
+    views: [{name, K, R, t, image (H,W,3 RGB uint8), mask (H,W 0..255)}]
+    Donus: texture (S,S,3 RGB uint8), info (sureler, goruslere gore kapsama, agirlik haritalari).
+    """
+    t0 = time.perf_counter()
+    S = int(uvd["tex_size"])
+    fid = uvd["face_id"]
+    valid = fid >= 0
+    rr, cc = np.nonzero(valid)
+    tf = fid[rr, cc]
+    b = uvd["bary"][rr, cc].astype(np.float64)
+    tri = faces[tf]
+    P = (verts[tri] * b[:, :, None]).sum(1)
+    vn = vertex_normals(verts.astype(np.float64), faces)
+    N = (vn[tri] * b[:, :, None]).sum(1)
+    N /= np.maximum(np.linalg.norm(N, axis=1, keepdims=True), 1e-12)
+
+    scene = o3d.t.geometry.RaycastingScene()
+    scene.add_triangles(o3d.core.Tensor(verts.astype(np.float32)), o3d.core.Tensor(faces.astype(np.uint32)))
+    t1 = time.perf_counter()
+
+    acc = np.zeros((len(P), 3))
+    wsum = np.zeros(len(P))
+    info = {"coverage": {}, "weights": {}}
+    for v in views:
+        R, t, K = np.asarray(v["R"], np.float64), np.asarray(v["t"], np.float64), np.asarray(v["K"], np.float64)
+        C = -R.T @ t
+        xc = P @ R.T + t
+        z = xc[:, 2]
+        u = K[0, 0] * xc[:, 0] / z + K[0, 2]
+        y = K[1, 1] * xc[:, 1] / z + K[1, 2]
+        H, W = v["image"].shape[:2]
+        inside = (z > 0) & (u >= 0) & (u < W) & (y >= 0) & (y < H)
+        d = C - P
+        dist = np.linalg.norm(d, axis=1)
+        d /= dist[:, None]
+        cos = np.clip((N * d).sum(1), 0.0, 1.0)
+        cand = inside & (cos > 0)
+        # gorunurluk
+        idx = np.nonzero(cand)[0]
+        rays = np.concatenate([np.broadcast_to(C, (len(idx), 3)), -d[idx]], 1).astype(np.float32)
+        hit = scene.cast_rays(o3d.core.Tensor(rays))["t_hit"].numpy()
+        vis = np.zeros(len(P), bool)
+        vis[idx] = np.abs(hit - dist[idx]) < VIS_TOL
+        m = render.sample_bilinear(soft_mask(v["mask"]), u, y)
+        w = np.where(vis, cos ** POW * m, 0.0)
+        sel = w > 1e-4
+        col = render.sample_bilinear(v["image"], u[sel], y[sel])
+        acc[sel] += w[sel, None] * col
+        wsum[sel] += w[sel]
+        info["coverage"][v["name"]] = float(sel.mean())
+        if debug:
+            wm = np.zeros((S, S), np.float32)
+            wm[rr, cc] = w
+            info["weights"][v["name"]] = wm
+    t2 = time.perf_counter()
+
+    seen = wsum > 1e-4
+    mean = (acc[seen].sum(0) / wsum[seen].sum()) if seen.any() else np.array([200.0, 160.0, 140.0])
+    col = (acc + PRIOR * mean) / (wsum + PRIOR)[:, None]      # gorulmeyen -> ortalama ten, yumusak gecis
+    tex = np.zeros((S, S, 3), np.float32)
+    tex[rr, cc] = col
+    tex = push_pull(tex, valid)
+    t3 = time.perf_counter()
+    info.update(seen=float(seen.mean()), time={"hazirlik": t1 - t0, "goruntuler": t2 - t1, "doldurma": t3 - t2})
+    return tex.clip(0, 255).astype(np.uint8), info
+
+
+def views_from_fit(fit: dict) -> list[dict]:
+    return [{"name": str(n), "K": fit["K"][i], "R": fit["R"][i], "t": fit["t"][i],
+             "image": fit["images"][i], "mask": fit["masks"][i]} for i, n in enumerate(fit["view_names"])]
+
+
+def write_debug(prefix: str, verts: np.ndarray, faces: np.ndarray, uvd: dict, tex: np.ndarray, info: dict) -> None:
+    """texture.png, texture_weights_<gorus>.png, texture_views.png (6 standart gorunum)."""
+    imwrite(config.DEBUG / f"{prefix}texture.png", cv2.cvtColor(tex, cv2.COLOR_RGB2BGR))
+    for name, wm in info["weights"].items():
+        imwrite(config.DEBUG / f"{prefix}texture_weights_{name}.png",
+                cv2.resize((wm * 255).clip(0, 255).astype(np.uint8), (1024, 1024), interpolation=cv2.INTER_AREA))
+    tiles = [render.render_textured(verts, faces, uvd["uv"], uvd["faces_uv"], tex, vw, 400)
+             for vw in ("front", "right45", "left45", "right90", "left90", "bottom")]
+    imwrite(config.DEBUG / f"{prefix}texture_views.png",
+            np.concatenate([np.concatenate(tiles[:3], 1), np.concatenate(tiles[3:], 1)], 0))
+
+
+# ----------------------------------------------------------------------------- self test
+
+def selftest() -> bool:
+    """Bilinen bir dokuyla sentetik fotograflar render edip geri bake eder ve karsilastirir."""
+    from backend.export import load_uv
+    from backend.uv import load_template
+    v, f, _ = load_template()
+    uvd = load_uv()
+    S = int(uvd["tex_size"])
+    fid = uvd["face_id"]
+    valid = fid >= 0
+    rr, cc = np.nonzero(valid)
+    P = (v[f[fid[rr, cc]]] * uvd["bary"][rr, cc][:, :, None]).sum(1)
+    # Gercek doku: 3D konuma bagli yumusak desen (UV'den bagimsiz, dikislerde surekli)
+    gt = np.zeros((S, S, 3), np.float32)
+    gt[rr, cc] = 128 + 100 * np.sin(np.stack([P[:, 0] * 90, P[:, 1] * 70 + 1, P[:, 2] * 80 + 2], 1))
+    gt = push_pull(gt, valid).clip(0, 255).astype(np.uint8)
+
+    views = []
+    for name in ("front", "right45", "left45", "right90", "left90"):
+        cam = render.camera(name, 1200)
+        img = render.render_textured(v, f, uvd["uv"], uvd["faces_uv"], gt, name, 1200)
+        hit = render.raycast(v, f, cam)
+        mask = ((hit["face_id"] >= 0) * 255).astype(np.uint8)
+        views.append({"name": name, "K": cam["K"], "R": cam["R"], "t": cam["t"],
+                      "image": cv2.cvtColor(img, cv2.COLOR_BGR2RGB), "mask": mask})
+    t0 = time.perf_counter()
+    tex, info = bake(v, f, uvd, views)
+    dt = time.perf_counter() - t0
+
+    # Hata: en az bir goruste guclu agirlikla gorulen texel'lerde
+    wmax = np.max(np.stack(list(info["weights"].values())), 0)
+    strong = valid & (wmax > 0.3)
+    err = np.abs(tex.astype(np.float32) - gt.astype(np.float32)).mean(-1)[strong]
+    write_debug("selftest_", v, f, uvd, tex, info)
+    imwrite(config.DEBUG / "selftest_texture_gt.png", cv2.cvtColor(gt, cv2.COLOR_RGB2BGR))
+    print(f"self test: {strong.sum()} texel, ortalama hata {err.mean():.2f}/255, %99'luk {np.percentile(err, 99):.1f}/255, "
+          f"gorulen texel %{100 * info['seen']:.1f}, sure {dt:.1f} sn {info['time']}")
+    ok = err.mean() < 3.0 and np.percentile(err, 99) < 20
+    print("SONUC:", "gecti" if ok else "HATALI")
+    return ok
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="UV doku")
+    ap.add_argument("fit_dir", nargs="?", help="fit.npz iceren klasor (out/<kisi>)")
+    ap.add_argument("--selftest", action="store_true")
+    a = ap.parse_args()
+    if a.selftest:
+        raise SystemExit(0 if selftest() else 1)
+    if not a.fit_dir:
+        ap.error("fit_dir ya da --selftest")
+    from backend.export import load_uv
+    t0 = time.perf_counter()
+    fit = load_fit(Path(a.fit_dir))
+    uvd = load_uv()
+    tex, info = bake(fit["vertices"].astype(np.float64), fit["faces"].astype(np.int64), uvd, views_from_fit(fit))
+    write_debug("", fit["vertices"], fit["faces"], uvd, tex, info)
+    print(f"doku {tex.shape[0]}^2, gorulen texel %{100 * info['seen']:.1f}, kapsama {info['coverage']}")
+    print(f"sure {time.perf_counter() - t0:.1f} sn (bake: {info['time']})")
+
+
+if __name__ == "__main__":
+    main()

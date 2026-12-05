@@ -119,8 +119,9 @@ fotoğrafta burun görüntünün **soluna** bakar, kişinin **sol** yanağı gö
       "view": "right90",
       "idx": [ ... ], "w": [ ... ]       // seyrek ağırlıklar: GLB vertex indeksleri ve 0–1 ağırlıklar
     }
-    // op = "rotate": "pivot": [..], "axis": [1,0,0]  (değer derece)
-    // op = "scale_x": "ref_width_mm": 9.8           (değer = genişlikteki mm değişimi)
+    // op = "rotate": "pivot": [..], "axis": [-1,0,0] (değer derece; sağ el kuralı, −X ekseni → + = uç yukarı)
+    // op = "scale_x": "ref_width_mm": 9.8, "ref_pair": ["dome_l", "dome_r"]
+    //                 (değer = ref_pair noktaları arasındaki genişliğin mm değişimi; ref_pair'de ağırlık her zaman 1)
   ],
   "ref_vertex": { "nasion": 1234, ... },  // bölüm 10.1: referansların GLB vertex indeksleri (canlı ölçüm için)
   "metrics":    [ ... ],                  // bölüm 10.1
@@ -179,12 +180,15 @@ Bu yüzden sıra önemli değildir. Başka araç aktif değilken ağırlığı 1
 
 | Araç (id) | op | Merkez / bölge | Başlangıç yarıçapları (iç → dış) | Referans görünüm |
 |---|---|---|---|---|
-| Sırt kemeri `dorsal_hump` (−4/+2 mm) | translate, axis +Z | rhinion | 3 → 11 mm | `right90` |
+| Sırt kemeri `dorsal_hump` (−4/+2 mm) | translate, axis +Z | sırt çizgisi (nasion→pronasale %30–%75, orta hat) | 3 → 10 mm | `right90` |
 | Uç çıkıklığı `tip_projection` (±4 mm) | translate, axis +Z | pronasale | 3 → 14 mm | `right90` |
-| Uç kalkıklığı `tip_rotation` (±15°) | rotate, axis +X, pivot subnasale (+ = uç yukarı) | pronasale | 4 → 14 mm | `right90` |
-| Uç genişliği `tip_width` (−3/+1 mm) | scale_x, ref = dome_l–dome_r | pronasale | 4 → 10 mm | `bottom` |
-| Kanat tabanı `alar_base` (−4/+2 mm) | scale_x, ref = alar_l–alar_r | alar_l, alar_r (yansımalı) | 3 → 10 mm | `bottom` |
-| Sırt genişliği `dorsum_width` (±2 mm) | scale_x, ref = dorsum_l–dorsum_r | rhinion | 4 → 12 mm | `front` |
+| Uç kalkıklığı `tip_rotation` (±15°) | rotate, axis **−X**, pivot subnasale (+ = uç yukarı) | pronasale | 4 → 14 mm | `right90` |
+| Uç genişliği `tip_width` (−3/+1 mm) | scale_x, ref_pair = dome_l–dome_r | pronasale | 4 → 10 mm* | `bottom` |
+| Kanat tabanı `alar_base` (−4/+2 mm) | scale_x, ref_pair = alar_l–alar_r | alar_l, alar_r (yansımalı) | 3 → 10 mm* | `bottom` |
+| Sırt genişliği `dorsum_width` (±2 mm) | scale_x, ref_pair = dorsum_l–dorsum_r | sırt çizgisi | 4 → 10 mm* | `front` |
+
+\* scale_x araçlarında iç yarıçap kişiye göre büyütülür: `ref_pair` noktaları merkeze iç yarıçaptan uzaksa
+`r_in` ve `r_out` aynı miktar artırılır (geçiş genişliği sabit). Böylece referans noktalarında ağırlık her zaman 1 olur.
 
 - **Ağırlık:** `w = 1 − smoothstep(r_in, r_out, geodesic(v, merkez))` uygulanır ve sonuç dilate edilmiş burun maskesiyle sınırlanır.
   Jeodezik mesafe mesh kenar grafında `scipy.sparse.csgraph.dijkstra` ile bulunur (5023 vertex, ~10 ms).
