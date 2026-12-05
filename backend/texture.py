@@ -34,6 +34,13 @@ PRIOR = 1e-3          # gorulmeyen texel'lerde ortalama tene cekme gucu
 PERSON_W = 0.25       # yuz maskesi disinda kalan kisi bolgesi (sac, kulak, boyun) agirligi
 # 90 derece kameralari kulak bolgesinde 1-2 cm kayabilir (Muhammet): buruna yakin tam, uzakta dusuk agirlik
 PROFILE_NEAR, PROFILE_FAR, PROFILE_MIN = 0.015, 0.035, 0.1
+# Kotu oturan goruslerin reddi. Uyum = gorusun yuz bolgesine verecegi agirligin ne kadari fotografta yuz
+# derisine (yuz maskesi) dusuyor. Kayan gorus yuzu saca / arka plana izdusurur. AGREE_LO altinda gorus dokuda
+# kullanilmaz, AGREE_HI ustunde tam, arasi yumusak. On gorus hep kullanilir.
+# Kalibrasyon (FEI 54 + ekip 3 kisi, 228 on-disi gorus): iyi gorusler >= 0.82 (ekip en dusuk 0.853), gozle kotu
+# oturanlar 0.00-0.68 (mesh saca / arka plana kaymis). Kamera 90 yerine ~60 dereceye donup yine deriye dusen
+# gorusler (FEI 31) bununla yakalanmaz; o fit'in isi.
+AGREE_LO, AGREE_HI = 0.70, 0.82
 
 
 # ----------------------------------------------------------------------------- yardimcilar
@@ -113,6 +120,8 @@ def bake(fit_npz_path: str | Path, debug: bool = False) -> np.ndarray:
     tex, info = bake_views(verts, faces, uvd, views_from_fit(fit), debug=debug)
     print(f"[texture] gorulen texel %{100 * info['seen']:.1f}, kapsama "
           + ", ".join(f"{k} %{100 * c:.0f}" for k, c in info["coverage"].items())
+          + ", uyum " + ", ".join(f"{k} {a:.2f}" + ("" if info["view_factor"][k] == 1 else f" (x{info['view_factor'][k]:.2f})")
+                                   for k, a in info["agreement"].items())
           + ", sure " + ", ".join(f"{k} {v:.1f}" for k, v in info["time"].items()) + " sn")
     if debug:
         write_debug("", verts, faces, uvd, tex, info)
@@ -179,6 +188,19 @@ def mesh_fill(n_verts: int, faces: np.ndarray, tri: np.ndarray, b: np.ndarray, a
     return (vcol[tri] * b[:, :, None]).sum(1)
 
 
+def view_agreement(geo: np.ndarray, face_t: np.ndarray, mask: np.ndarray, u: np.ndarray, y: np.ndarray) -> float:
+    """Gorusun yuz bolgesi texel'lerine verdigi agirligin fotografta yuz maskesine dusen orani (0..1).
+    Yuzu neredeyse hic gormuyorsa 1 (yargilanacak bir sey yok)."""
+    sel = (geo > 1e-4) & face_t
+    tot = geo[sel].sum()
+    if tot < 1.0:
+        return 1.0
+    H, W = mask.shape[:2]
+    ui = np.clip(np.round(u[sel]).astype(np.int64), 0, W - 1)
+    yi = np.clip(np.round(y[sel]).astype(np.int64), 0, H - 1)
+    return float((geo[sel] * (mask[yi, ui] > 127)).sum() / tot)
+
+
 def bake_views(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict], debug: bool = True,
                nose_idx: np.ndarray | None = None) -> tuple[np.ndarray, dict]:
     """Doku uret. verts (5023,3) kisinin mesh'i, faces FLAME ucgenleri (UV ucgen sirasi ile ayni).
@@ -215,11 +237,15 @@ def bake_views(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict
         neck[flame_mask("neck")] = True
         person_ok = ~neck[tri].any(1)
     photo_ok = ~inner_mouth_faces()[tf] if len(faces) == len(inner_mouth_faces()) else np.ones(len(P), bool)
+    face = np.zeros(len(verts), bool)
+    face[flame_mask("face")] = True
+    face_t = face[tri].all(1)
     t1 = time.perf_counter()
 
     acc = np.zeros((len(P), 3))
     wsum = np.zeros(len(P))
-    info = {"coverage": {}, "weights": {}}
+    info = {"coverage": {}, "weights": {}, "agreement": {}, "view_factor": {}}
+    per_view = []
     for v in views:
         R, t, K = np.asarray(v["R"], np.float64), np.asarray(v["t"], np.float64), np.asarray(v["K"], np.float64)
         C = -R.T @ t
@@ -244,24 +270,30 @@ def bake_views(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict
         if v.get("person") is not None:                          # sac / kulak dusuk agirlikla (boyun haric)
             mp = render.sample_bilinear(soft_mask(v["person"]), u, y)
             m = np.maximum(m, PERSON_W * mp * person_ok)
-        w = np.where(vis & photo_ok, cos ** POW * m, 0.0)
+        geo = np.where(vis & photo_ok, cos ** POW, 0.0)          # maskesiz agirlik (uyum olcumu icin)
         if "90" in str(v["name"]):
-            w *= profile_w
+            geo *= profile_w
+        w = geo * m
+        info["agreement"][v["name"]] = view_agreement(geo, face_t, v["mask"], u, y)
         sel = w > 1e-4
-        col = render.sample_bilinear(v["image"], u[sel], y[sel])
-        acc[sel] += w[sel, None] * col
-        wsum[sel] += w[sel]
-        info["coverage"][v["name"]] = float(sel.mean())
+        per_view.append((v["name"], sel, w[sel], render.sample_bilinear(v["image"], u[sel], y[sel])))
         if debug:
             wm = np.zeros((S, S), np.float32)
             wm[rr, cc] = w
             info["weights"][v["name"]] = wm
+    for name, sel, ws, col in per_view:
+        a = info["agreement"][name]
+        k = 1.0 if name == "front" else float(np.clip((a - AGREE_LO) / (AGREE_HI - AGREE_LO), 0.0, 1.0))
+        k = k * k * (3 - 2 * k)                                  # smoothstep
+        info["view_factor"][name] = k
+        if k > 0:
+            acc[sel] += (k * ws)[:, None] * col
+            wsum[sel] += k * ws
+        info["coverage"][name] = float(sel.mean()) if k > 0 else 0.0
     t2 = time.perf_counter()
 
     seen = wsum > 1e-4
     # Gorulmeyen yerlerin dolgu rengi: yalniz yuz (ten) bolgesinin ortalamasi, sac karismasin
-    face = np.zeros(len(verts), bool)
-    face[flame_mask("face")] = True
     skin = seen & face[tri].all(1)
     src = skin if skin.sum() > 1000 else seen
     # medyan: sakal / kas / goz gibi koyu bolgeler ten rengini koyulastirmasin
