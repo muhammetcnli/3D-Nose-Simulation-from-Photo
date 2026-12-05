@@ -144,6 +144,9 @@ def run(job_dir: str, images: dict[str, str], progress_cb) -> dict:
     timings[step_t["name"]] = round(time.perf_counter() - step_t["t"], 3)
     timings["total"] = round(time.perf_counter() - t_start, 3)
 
+    oval = [None if res.oval_px is None or not np.isfinite(e) else round(float(e), 2)
+            for e in (res.oval_px if res.oval_px is not None else [np.nan] * len(res.view_names))]
+    oval_ok = [e for e in oval if e is not None]
     report = {
         "version": 1,
         "timings": timings,
@@ -157,8 +160,11 @@ def run(job_dir: str, images: dict[str, str], progress_cb) -> dict:
         "intercanthal_mm": round(res.intercanthal_mm, 1),
         "views": [{"name": n, "width": int(pr.views[n].image.shape[1]), "height": int(pr.views[n].image.shape[0]),
                    "K": res.K[k].round(3).tolist(), "R": res.R[k].round(6).tolist(), "t": res.t[k].round(6).tolist(),
-                   "reproj_px": round(float(res.reproj_px[k]), 2)} for k, n in enumerate(res.view_names)],
+                   "reproj_px": round(float(res.reproj_px[k]), 2),
+                   "oval_px": oval[k]} for k, n in enumerate(res.view_names)],
         "accuracy": {"reproj_px_mean": round(float(np.mean(res.reproj_px)), 2),
+                     # yanak/çene ovali noktalarının model yüz sınırına ortalama uzaklığı (ön / 45° görüşler)
+                     "oval_px_mean": round(float(np.mean(oval_ok)), 2) if oval_ok else None,
                      # burun profil siluetinin fotoğraftan ortalama farkı (±90° görüşler, nasion → subnasale)
                      "silhouette_err_mm": (round(nres.silhouette_err_mm_mean, 2)
                                            if nres is not None and nres.silhouette_err_mm else None),

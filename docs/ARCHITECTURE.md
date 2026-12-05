@@ -225,6 +225,8 @@ Bu yüzden sıra önemli değildir. Başka araç aktif değilken ağırlığı 1
 1. Rijit aşama (150 adım, Adam): görüş başına `R_i` (axis-angle) ve `t_i`. Ortak parametre `log f`.
 2. Şekil aşaması (300 adım): β ve ψ eklenir. Kayıplar:
    - landmark reprojeksiyonu (Huber, burun landmark'ları ×3 ağırlık)
+   - yanak/çene ovali: MediaPipe'ın oval noktaları (FLAME gömmesinde yok) FLAME yüz maskesinin dış sınır eğrisine
+     kayan nokta-eğri mesafesiyle bağlanır. Ön görüşte hepsi; 45°'de yakın taraf + çene (uzak taraf kapalı).
    - `‖β‖²` ve `‖ψ‖²` önselleri
 3. 90° görüşlerde MediaPipe zayıf kalır. Bu görüşlerde landmark ağırlığı düşürülür ve görüş sadece `nose.py`'deki profil kaybına girer.
 
@@ -365,8 +367,8 @@ Ayrıntılı görev dağılımı `docs/roadmap/` altındaki kişisel dosyalardad
 - `backend/photo_warp.py → warp(job, view, values) -> np.ndarray`. Yer değiştirmeler `tools.py → apply_tools()` (Eren'in Python referansı) ile hesaplanır, görüntü dışında ayrı bir araç matematiği yazılmaz.
 
 ### 10.3 Fotoğraf üstü bindirme / kişiye özgülük kanıtı (Muhammet verir, Salih gösterir)
-- `report.json → views: [{name, width, height, K, R, t, reproj_px}]` (fotoğrafın küçültülmüş boyutuna göre).
-- `report.json → accuracy: {reproj_px_mean, silhouette_err_mm, intercanthal_mm}`.
+- `report.json → views: [{name, width, height, K, R, t, reproj_px, oval_px}]` (fotoğrafın küçültülmüş boyutuna göre; `oval_px` ±90°'de `null`).
+- `report.json → accuracy: {reproj_px_mean, oval_px_mean, silhouette_err_mm, intercanthal_mm}`. `oval_px_mean`: yanak/çene hattı noktalarının model yüz sınırına ortalama uzaklığı.
 - Ön yüz bu kamerayla mesh'i fotoğrafın üstüne çizer (dönüşüm formülü Salih'in yol haritasında).
 
 ### 10.4 Hazır şablonlar (Eren tanımlar, Salih gösterir)

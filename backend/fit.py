@@ -12,6 +12,9 @@ Akış:
    yalnız dikey eksen etrafında dönmüş" önseliyle başlar ve öyle kalmaya zorlanır (45° görüşler de böyle).
 4. Şekil aşaması: β (100), ψ (50) + tüm kameralar birlikte. Burun noktaları x3, görünmeyen taraftaki
    noktalar düşük ağırlık, profil noktaları ayrıca. Önseller: standart normal β, daha sıkı ψ.
+   Yanak/çene hattı: MediaPipe'ın oval noktaları FLAME yüz maskesinin dış sınır eğrisine kayan nokta-eğri
+   mesafesiyle bağlanır (ön görüşte hepsi; 45°'de yakın taraf + çene, uzak taraf kapalı olduğundan yok).
+   Bu olmadan çene altı serbest kalıyor, gerçek çene kenarı dokuda modelin boynuna düşüyordu.
 
 Kayıp, MAP biçiminde: 0.5·Σ huber(e/σ) + 0.5·λβ‖β‖² + 0.5·λψ‖ψ‖² + odak önseli.
 e = piksel hatası × 1000 / yüz boyutu (px), yani "1000 px'lik yüzde piksel" cinsinden.
@@ -43,6 +46,16 @@ PROFILE_TILT_SIGMA_DEG = 8.0  # ±90° kamerası: ön kameraya göre dikey eksen
 PROFILE_YAW_SIGMA_DEG = 10.0  # ve dikey eksen etrafındaki dönüş ~ N(±90°, 10°): orta hat noktaları yaw'ı
                               # neredeyse hiç belirlemez; serbest kalınca burun çıkıntısı farkını emiyordu
 INTERCANTHAL_RANGE_MM = (28.0, 38.0)
+# Yüz ovali (yanak + çene hattı): MediaPipe'ın oval noktaları FLAME gömmesinde yok. Bunlar FLAME yüz maskesinin
+# dış sınırına (kulak önünden çene altına giden eğri) eşlenir; nokta eğri boyunca kayabilir (en yakın parça).
+OVAL_PAIRS = ((234, 454), (93, 323), (132, 361), (58, 288), (172, 397), (136, 365), (150, 379), (149, 378),
+              (176, 400), (148, 377))   # (kişinin sağı, solu), elmacık hizasından çeneye; alın/şakak saç yüzünden yok
+OVAL_CHIN = 152
+OVAL_FAR_VISIBLE = 2        # 45°'de uzak taraftan yalnız çeneye en yakın 2 nokta görünür, gerisi kapalı (tahmin)
+OVAL_OBLIQUE_SIN = 0.34     # kamera yönü orta düzlemden ~20°'den fazla ayrılınca görüş "eğik" sayılır
+OVAL_Y_TOP = 0.03           # eğrinin üst ucu (m, şablonda): göz hizası; 234/454 bunun altında kalır
+SIGMA_OVAL = 6.0            # oval noktaları iç landmark'lardan gürültülü (sakal, gölge)
+OVAL_WEIGHT = 1.0
 
 
 def _rodrigues(r):
@@ -101,6 +114,67 @@ class _Adam:
                     p.sub_(lr / c1 * m / ((v / c2).sqrt() + self.eps))
 
 
+_OVAL_CURVE = None
+
+
+def _oval_curve() -> tuple[np.ndarray, int]:
+    """FLAME yüz maskesinin dış sınır halkasının y < OVAL_Y_TOP kısmı, sıralı (kişinin sağ şakağından çeneden
+    geçip sol şakağına). İkinci değer çene ortasındaki vertex'in eğrideki sırası."""
+    global _OVAL_CURVE
+    if _OVAL_CURVE is not None:
+        return _OVAL_CURVE
+    fl = get_flame()
+    v = fl.v_template
+    inside = np.zeros(len(v), bool)
+    inside[fl.masks["face"]] = True
+    F = fl.faces[inside[fl.faces].all(1)]
+    e = np.sort(np.concatenate([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]]), 1)
+    u, c = np.unique(e, axis=0, return_counts=True)
+    nb: dict[int, list] = {}
+    for a, b in u[c == 1]:                       # tek üçgene ait kenar = sınır (dış halka + göz, burun, ağız delikleri)
+        nb.setdefault(int(a), []).append(int(b))
+        nb.setdefault(int(b), []).append(int(a))
+    loops, seen = [], set()
+    for s in nb:
+        if s in seen:
+            continue
+        loop, prev, cur = [s], None, s
+        seen.add(s)
+        while True:
+            nxt = [x for x in nb[cur] if x != prev and x not in seen]
+            if not nxt:
+                break
+            prev, cur = cur, nxt[0]
+            loop.append(cur)
+            seen.add(cur)
+        loops.append(loop)
+    loop = np.array(max(loops, key=lambda l: np.ptp(v[l, 0])))         # dış halka en geniş olan
+    loop = np.roll(loop, -int(np.argmax(v[loop, 1])))                   # tepeden başla
+    if v[loop[len(loop) // 4], 0] > 0:                                  # önce kişinin sağına (x < 0) in
+        loop = np.concatenate([loop[:1], loop[1:][::-1]])
+    keep = np.flatnonzero(v[loop, 1] < OVAL_Y_TOP)
+    curve = loop[keep[0]: keep[-1] + 1]
+    low = np.flatnonzero(v[curve, 1] < v[curve, 1].min() + 0.02)       # çene altı; orta hatta en yakını
+    chin = int(low[np.argmin(np.abs(v[curve[low], 0]))])
+    _OVAL_CURVE = (curve, chin)
+    return _OVAL_CURVE
+
+
+def _oval_points(R: np.ndarray, t: np.ndarray, front: bool) -> list[tuple[int, str]]:
+    """Görüşte kullanılacak oval noktaları: (MediaPipe indeksi, eğri yarısı 'r' / 'l' / 'c').
+    Ön görüş: hepsi. Eğik görüş: yakın taraf + çene ucu + uzak taraftan çeneye en yakın OVAL_FAR_VISIBLE nokta."""
+    C = -R.T @ t                                                        # kamera merkezi, model ekseninde
+    oblique = not front and abs(C[0]) / (np.linalg.norm(C) + 1e-12) > OVAL_OBLIQUE_SIN
+    pts = [(OVAL_CHIN, "c")]
+    for i, (a, b) in enumerate(OVAL_PAIRS):
+        far_ok = i >= len(OVAL_PAIRS) - OVAL_FAR_VISIBLE
+        if not oblique or C[0] < 0 or far_ok:        # kamera kişinin sağında (x < 0) ise sağ taraf yakın
+            pts.append((a, "r"))
+        if not oblique or C[0] > 0 or far_ok:
+            pts.append((b, "l"))
+    return pts
+
+
 def _load_refs() -> dict[str, int]:
     p = ASSETS / "nose_refs.json"
     if p.exists():
@@ -123,6 +197,7 @@ class FitResult:
     intercanthal_mm: float
     timings: dict = field(default_factory=dict)
     warnings: list = field(default_factory=list)
+    oval_px: np.ndarray | None = None    # (V,) yanak/çene ovali noktalarının model eğrisine ortalama uzaklığı (px), profilde nan
 
 
 def fit(views: dict, steps_rigid: int = STEPS_RIGID, steps_shape: int = STEPS_SHAPE,
@@ -143,10 +218,11 @@ def fit(views: dict, steps_rigid: int = STEPS_RIGID, steps_shape: int = STEPS_SH
         raise ValueError("fit: ön görüşte landmark yok")
     names = lmk_views + prof_views
 
-    # ---- yalnız gereken vertex'ler (hız): landmark üçgenleri + profil referansları + göz köşeleri
+    # ---- yalnız gereken vertex'ler (hız): landmark üçgenleri + profil referansları + göz köşeleri + oval eğrisi
     prof_keys = [k for k in PROFILE_WEIGHTS if k in refs]
+    curve, chin = _oval_curve()
     need = np.unique(np.concatenate([fl.lmk_vert_idx.ravel(),
-                                     [refs[k] for k in prof_keys], [refs["en_l"], refs["en_r"]]]))
+                                     [refs[k] for k in prof_keys], [refs["en_l"], refs["en_r"]], curve]))
     loc = {int(g): i for i, g in enumerate(need)}
     T = lambda a: torch.as_tensor(np.ascontiguousarray(a), dtype=dt, device=device)
     v0 = T(fl.v_template[need])
@@ -155,6 +231,10 @@ def fit(views: dict, steps_rigid: int = STEPS_RIGID, steps_shape: int = STEPS_SH
     lmk_tri = torch.as_tensor(np.vectorize(loc.get)(fl.lmk_vert_idx), device=device)
     lmk_b = T(fl.lmk_b_coords)
     prof_loc = {k: loc[refs[k]] for k in prof_keys}
+    curve_loc = torch.as_tensor([loc[int(g)] for g in curve], device=device)
+    halves = {"r": np.arange(0, min(chin + 3, len(curve))),            # çene ucunu biraz aşar: nokta kayabilsin
+              "l": np.arange(max(chin - 2, 0), len(curve)),
+              "c": np.arange(max(chin - 6, 0), min(chin + 7, len(curve)))}
 
     beta = torch.zeros(N_SHAPE, dtype=dt, device=device, requires_grad=True)
     psi = torch.zeros(N_EXPR, dtype=dt, device=device, requires_grad=True)
@@ -224,6 +304,17 @@ def fit(views: dict, steps_rigid: int = STEPS_RIGID, steps_shape: int = STEPS_SH
         return f * xc[..., :2] / xc[..., 2:3] + T(c0[n])
 
     vis_w = {n: torch.ones(len(fl.lmk_mp_index), dtype=dt, device=device) for n in lmk_views}
+    oval_obs: dict = {}         # görüş → ((P, 2) gözlem, (P, S) izinli eğri parçaları); rijit aşamadan sonra kurulur
+
+    def oval_d2(n, Q):
+        """Oval noktalarının izdüşen eğriye (Q: eğri vertex'lerinin izdüşümü) uzaklığının karesi (px²), (P,):
+        kendi yarısındaki en yakın parçaya."""
+        o, allowed = oval_obs[n]
+        A, AB = Q[:-1], Q[1:] - Q[:-1]
+        AP = o[:, None, :] - A[None]
+        s = ((AP * AB).sum(-1) / ((AB * AB).sum(-1) + 1e-9)).clamp(0.0, 1.0)
+        d2 = ((AP - s[..., None] * AB) ** 2).sum(-1)
+        return torch.where(allowed, d2, torch.full_like(d2, 1e12)).min(1).values
 
     ey = T([0.0, 1.0, 0.0])
     tilt_w = 1.0 / np.deg2rad(PROFILE_TILT_SIGMA_DEG) ** 2
@@ -234,11 +325,19 @@ def fit(views: dict, steps_rigid: int = STEPS_RIGID, steps_shape: int = STEPS_SH
         vs = verts_sub()
         L3 = lmk3d(vs)
         total = 0.0
+        oval = shape and OVAL_WEIGHT > 0
+        if oval:
+            X = torch.cat([L3, vs[curve_loc]])                 # landmark + oval eğrisi tek izdüşümde
         for n in lmk_views:
-            e = (project(n, L3) - obs[n]) * (1000.0 / scale[n]) / SIGMA
+            P = project(n, X if oval else L3)
+            e = (P[:len(L3)] - obs[n]) * (1000.0 / scale[n]) / SIGMA
             w = vis_w[n] * torch.where(is_nose, NOSE_WEIGHT, 1.0)
             total = total + 0.5 * (torch.nn.functional.huber_loss(e, torch.zeros_like(e), reduction="none",
                                                                   delta=1.0).sum(-1) * w).sum()
+            if oval and n in oval_obs:
+                e2 = oval_d2(n, P[len(L3):]) * (1000.0 / scale[n] / SIGMA_OVAL) ** 2
+                hub = torch.where(e2 < 1.0, 0.5 * e2, torch.sqrt(e2.clamp_min(1.0)) - 0.5)   # huber, δ = 1
+                total = total + 0.5 * OVAL_WEIGHT * hub.sum()
         if use_prof:
             for n in prof_views:
                 ks, o = obs[n]
@@ -286,6 +385,13 @@ def fit(views: dict, steps_rigid: int = STEPS_RIGID, steps_shape: int = STEPS_SH
             pc = X0 @ R.T + t
             cosv = ((ln @ R.T) * (-pc / np.linalg.norm(pc, axis=1, keepdims=True))).sum(1)
             vis_w[n] = T(np.clip((cosv + 0.1) / 0.35, 0.05, 1.0))
+            pts = _oval_points(R.astype(np.float64), t.astype(np.float64), n == "front")
+            allowed = np.zeros((len(pts), len(curve) - 1), bool)
+            for i, (_, key) in enumerate(pts):
+                h = halves[key]
+                allowed[i, h[0]: h[-1]] = True                  # yarının vertex'leri arasındaki parçalar
+            oval_obs[n] = (T(views[n].landmarks[[p[0] for p in pts], :2]),
+                           torch.as_tensor(allowed, device=device))
 
     # ---- 3) ±90° kameraları: ön kamera · Ry(∓90°), ölçek ve öteleme profil noktalarından
     with torch.no_grad():
@@ -318,7 +424,7 @@ def fit(views: dict, steps_rigid: int = STEPS_RIGID, steps_shape: int = STEPS_SH
         b = beta.cpu().numpy().copy()
         p = psi.cpu().numpy().copy()
         verts = fl.forward(b, p).astype(np.float32)
-        Ks, Rs, ts, err = [], [], [], []
+        Ks, Rs, ts, err, oerr = [], [], [], [], []
         vs = verts_sub()
         L3 = lmk3d(vs)
         for n in names:
@@ -332,6 +438,7 @@ def fit(views: dict, steps_rigid: int = STEPS_RIGID, steps_shape: int = STEPS_SH
                 ks, o = obs[n]
                 d = (project(n, vs[[prof_loc[k] for k in ks]]) - o).norm(dim=-1)
             err.append(float(d.mean()))
+            oerr.append(float(oval_d2(n, project(n, vs[curve_loc])).sqrt().mean()) if n in oval_obs else float("nan"))
 
     ic = float(np.linalg.norm(verts[refs["en_l"]] - verts[refs["en_r"]]) * 1000)
     if not INTERCANTHAL_RANGE_MM[0] <= ic <= INTERCANTHAL_RANGE_MM[1]:
@@ -339,7 +446,7 @@ def fit(views: dict, steps_rigid: int = STEPS_RIGID, steps_shape: int = STEPS_SH
     timings["total"] = time.perf_counter() - t_start
     return FitResult(vertices=verts, beta=b, psi=p, view_names=list(names), K=np.array(Ks), R=np.array(Rs),
                      t=np.array(ts), reproj_px=np.array(err, dtype=np.float32), intercanthal_mm=ic,
-                     timings=timings, warnings=warnings)
+                     timings=timings, warnings=warnings, oval_px=np.array(oerr, dtype=np.float32))
 
 
 def _vertex_normals(v: np.ndarray, f: np.ndarray) -> np.ndarray:
@@ -395,6 +502,11 @@ def debug_overlay(view, res: FitResult, k: int) -> np.ndarray:
     nf = front & nose[f].all(1)
     cv2.polylines(img, list(np.round(uv[f[nf]]).astype(np.int32)), True, (0, 140, 255), 1, cv2.LINE_AA)
     if view.lmk_ok:
+        curve, _ = _oval_curve()                                  # oval eğrisi (camgöbeği) ve oval noktaları (mor)
+        cv2.polylines(img, [np.round(uv[curve]).astype(np.int32)], False, (255, 255, 0), 2, cv2.LINE_AA)
+        for a, b in OVAL_PAIRS + ((OVAL_CHIN, OVAL_CHIN),):
+            for j in (a, b):
+                cv2.circle(img, tuple(np.int32(view.landmarks[j, :2])), 5, (255, 0, 255), -1)
         L = view.landmarks[fl.lmk_mp_index, :2]
         P = fl.landmarks_3d(v) @ R.T + t
         P = (P @ K.T)[:, :2] / P[:, 2:3]
@@ -453,7 +565,8 @@ def main(argv=None) -> int:
         print(f"   |β| {np.linalg.norm(res.beta):.2f}  |ψ| {np.linalg.norm(res.psi):.2f}  "
               f"iç göz köşeleri {res.intercanthal_mm:.1f} mm")
         for k, n in enumerate(res.view_names):
-            print(f"   {n:8s} hata {res.reproj_px[k]:5.2f} px")
+            ov = "" if res.oval_px is None or not np.isfinite(res.oval_px[k]) else f"  oval {res.oval_px[k]:5.2f} px"
+            print(f"   {n:8s} hata {res.reproj_px[k]:5.2f} px{ov}")
             imwrite(REPO_ROOT / "out" / "debug" / f"fit_{d.name}_{n}.jpg", debug_overlay(pr.views[n], res, k))
         for w in pr.warnings + res.warnings:
             print("   uyarı:", w)
