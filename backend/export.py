@@ -48,8 +48,8 @@ def tools_json(verts: np.ndarray, faces: np.ndarray, masks: dict, refs: dict[str
         "refs": {k: np.round(verts[i], 6).tolist() for k, i in refs.items()},
         "tools": tools.build(verts, faces, masks, refs, fi),
         "ref_vertex": {k: first[i] for k, i in refs.items()},
-        "metrics": [],      # 22:00 teslimi (bolum 10.1)
-        "presets": [],      # 22:00 teslimi (bolum 10.4)
+        "metrics": tools.METRICS,      # bolum 10.1, hesap: tools.compute_metrics / frontend metrics.js
+        "presets": tools.PRESETS,      # bolum 10.4
     }
 
 

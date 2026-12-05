@@ -111,18 +111,18 @@ def run(job_dir: str, images: dict[str, str], progress_cb) -> dict:
         warn(w)
     vertices_flame = res.vertices.copy()
 
-    # ---- 3) nose (nose.py hazır olunca)
+    # ---- 3) nose: burun bölgesine serbest ofset (profil siluet + landmark)
     step("nose")
+    nres = None
     try:
         from backend import nose
-    except ImportError:
-        nose = None
-    if nose is not None:
-        try:
-            res.vertices = nose.refine(pr.views, res)
-        except Exception as e:
-            res.vertices = vertices_flame
-            fallback("nose", e, "vertices_flame", "Burun ince ayarı yapılamadı; FLAME burnu kullanıldı.")
+        nres = nose.refine(pr.views, res)
+        res.vertices = nres.vertices
+    except Exception as e:
+        res.vertices = vertices_flame
+        fallback("nose", e, "vertices_flame", "Burun ince ayarı yapılamadı; FLAME burnu kullanıldı.")
+    if nres is not None and not nres.silhouette_err_mm:
+        warn("Profil (90°) fotoğrafı olmadığı için burun profili yalnız 45° fotoğraflardan tahmin edildi.")
     save_fit(job_dir / "fit.npz", res, paths, vertices_flame=vertices_flame)
 
     # ---- 4–6) doku + GLB + tools.json: Eren'in export.run(job_dir) tek çağrısı (doku hatasında kendi içinde
@@ -159,8 +159,18 @@ def run(job_dir: str, images: dict[str, str], progress_cb) -> dict:
                    "K": res.K[k].round(3).tolist(), "R": res.R[k].round(6).tolist(), "t": res.t[k].round(6).tolist(),
                    "reproj_px": round(float(res.reproj_px[k]), 2)} for k, n in enumerate(res.view_names)],
         "accuracy": {"reproj_px_mean": round(float(np.mean(res.reproj_px)), 2),
-                     "silhouette_err_mm": None,          # nose.py profil kaybı gelince
+                     # burun profil siluetinin fotoğraftan ortalama farkı (±90° görüşler, nasion → subnasale)
+                     "silhouette_err_mm": (round(nres.silhouette_err_mm_mean, 2)
+                                           if nres is not None and nres.silhouette_err_mm else None),
                      "intercanthal_mm": round(res.intercanthal_mm, 1)},
+        "nose": None if nres is None else {
+            "silhouette_err_mm": {n: {"flame": round(a, 2), "nose": round(b, 2)}
+                                  for n, (a, b) in nres.silhouette_err_mm.items()},
+            "landmark_err_px": {n: {"flame": round(a, 2), "nose": round(b, 2)}
+                                for n, (a, b) in nres.landmark_err_px.items()},
+            "max_delta_mm": round(nres.max_delta_mm, 2),
+            "timings": {k: round(v, 3) for k, v in nres.timings.items()},
+        },
     }
     (job_dir / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     progress_cb("export", 1.0)

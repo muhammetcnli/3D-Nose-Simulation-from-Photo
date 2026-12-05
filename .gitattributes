@@ -11,4 +11,5 @@
 *.gif     binary
 *.png     binary
 *.jpg     binary
+*.jpeg    binary
 *.mp4     binary
