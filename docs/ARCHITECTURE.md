@@ -281,10 +281,21 @@ Bu yüzden sıra önemli değildir. Başka araç aktif değilken ağırlığı 1
 **`texture.py`**
 1. Texel'in 3D konumu ve normali hesaplanır, her görüşe projekte edilip `cv2.remap` ile örneklenir.
 2. Görünürlük Open3D `RaycastingScene` ile belirlenir: kameradan texel'e ışın atılır, ilk çarpılan yüz aynı mı diye bakılır.
-3. Ağırlık: `cos(normal, bakış)^3 × yüz maskesi × görünürlük`. Maske kenarları 15 px erode edilip yumuşatılır.
-4. Renk eşitleme: her görüş için Lab uzayında, ön görüşle örtüşen texel'lerde ortalama ve std eşlenir.
-5. **v1:** ağırlıklı ortalama. **v2:** 4 seviyeli Laplacian piramit blending.
-6. Boşluklar (kafa arkası, ağız içi): önce push-pull doldurma, sonra UV adalarının kenarına 8 px dilatasyon (dikiş izi olmasın diye).
+3. Ağırlık: `cos(normal, bakış)^3 × maske × görünürlük`. Maske kenarları 15 px erode edilip yumuşatılır. Yüz derisi
+   tam ağırlık alır; saç ve boyun derisi sınıf haritasından (`seg`) `PERSON_W` ile girer. Kıyafet, arka plan ve
+   kıyafete 25 px'ten yakın ten hiç girmez (yaka kenarı ve kumaşın boyna yansıyan rengi). Uyumu kötü görüş
+   (fit kaymış, yüz saça / arka plana düşüyor) azaltılır ya da atılır (`AGREE_*`, `report.json` → `texture.view_factor`).
+   Göz bölgesi, göz küresi ve dudakta ön dışı görüşler ×0.1: kişi her fotoğrafta kameraya baktığı için iris her
+   görüşte göz küresinin başka yerinde; karışınca soluk "hayalet iris" ve çift kaş oluşuyordu.
+4. Renk eşitleme: görüşler ön görüşle başlayarak sırayla, önceki görüşlerle ortak yüz vertex'lerinde (ikisinin de
+   < ~54° gördüğü yerler) log oranın ağırlıklı medyanıyla kanal kazancı alır. Kazanç yarım uygulanır ve 0.8–1.25
+   ile sınırlıdır (`report.json` → `texture.gain`).
+5. İki bantlı birleştirme: alçak bant (vertex aralığında renk ve ışık) tüm görüşlerin ağırlıklı ortalaması, ince
+   ayrıntı (kaş, kirpik, sakal, gözenek) ağırlığın 4. kuvvetiyle, pratikte o noktaya en dik bakan görüşten. Fit
+   1–3 mm kayınca düz ortalama ayrıntıyı çift ve bulanık yapıyordu (ekipte netlik ~%40, göz netliği ~2 kat arttı).
+6. Boşluklar (kafa arkası, ağız içi): görülen renkler mesh üzerinde komşulara yayılır, UV boşlukları push-pull ile
+   doldurulur (dikiş izi olmasın diye). Burun deliği içi (burun vertex'lerinin ortam kapanması ≥ ~0.6) hiçbir
+   fotoğraf görmüyorsa koyu tene (medyan ten × 0.22) boyanır; alttan fotoğrafın iyi gördüğü kısım kendi rengini korur.
 7. **Kulak, boyun ve kafanın yanı (herkes için genel kural, `GENERIC_*`):** bu bölgelerde fit 1–2 cm kayabildiği için
    fotoğraf kulağı model kulağına ve yanındaki kafa derisine kayık boyanıyordu (çift kulak); saç ve yaka rengi de
    bulaşıyordu. Artık:

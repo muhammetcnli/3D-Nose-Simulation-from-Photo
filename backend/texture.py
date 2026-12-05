@@ -108,6 +108,14 @@ GAIN_MIN, GAIN_MAX = 0.8, 1.25
 FRONT_REGION_W = 0.1
 FRONT_REGIONS = ("eye_region", "left_eyeball", "right_eyeball", "lips")
 VIEW_ORDER = ("front", "right45", "left45", "right90", "left90", "alt")
+# Burun deligi ici: hicbir fotografin gormedigi delik ici mesh dolgusuyla ten rengi kaliyordu (alttan bakista
+# burun deligi yok gibi). Delik ici, burun vertex'lerinin ortam kapanmasiyla (1.2 cm icinde carpan isin payi)
+# bulunur: 3 kiside delik ici >= 0.7, kanat kivrimi <= 0.4. Gorulmeyen kismi koyu tene boyanir; fotografin iyi
+# gordugu kisim (alttan fotograf) kendi rengini korur.
+NOSTRIL_AO = (0.45, 0.75)     # kapanma: alt esikte 0, ust esikte tam delik ici
+NOSTRIL_AO_RAYS, NOSTRIL_AO_DIST = 96, 0.012
+NOSTRIL_SEEN = 0.15           # texel agirligi (~cos^3) bunun ustundeyse fotograf rengi tam korunur
+NOSTRIL_DARK = 0.22           # delik ici rengi = medyan ten rengi x bu
 
 
 # ----------------------------------------------------------------------------- yardimcilar
@@ -349,6 +357,23 @@ def hair_detail(tex: np.ndarray, rr: np.ndarray, cc: np.ndarray, tri: np.ndarray
     out = tex.copy()
     out[rr, cc] += (a * D[rr, cc])[:, None]
     return out
+
+
+def nostril_cavity(scene, verts: np.ndarray, vn: np.ndarray, tri: np.ndarray, b: np.ndarray,
+                   nose_idx: np.ndarray) -> np.ndarray:
+    """Texel basina burun deligi ici payi (0..1): burun vertex'lerinin ortam kapanmasi, NOSTRIL_AO ile yumusak."""
+    rng = np.random.default_rng(0)                              # tekrarlanabilir
+    nv = np.repeat(vn[nose_idx], NOSTRIL_AO_RAYS, 0)
+    r = rng.normal(size=nv.shape)
+    d = nv + r / np.maximum(np.linalg.norm(r, axis=1, keepdims=True), 1e-12)   # kosinus agirlikli yarikure
+    d /= np.maximum(np.linalg.norm(d, axis=1, keepdims=True), 1e-12)
+    org = np.repeat(verts[nose_idx], NOSTRIL_AO_RAYS, 0) + nv * 3e-4
+    th = scene.cast_rays(o3d.core.Tensor(np.concatenate([org, d], 1).astype(np.float32)))["t_hit"].numpy()
+    ao = (th < NOSTRIL_AO_DIST).reshape(len(nose_idx), NOSTRIL_AO_RAYS).mean(1)
+    c = np.clip((ao - NOSTRIL_AO[0]) / (NOSTRIL_AO[1] - NOSTRIL_AO[0]), 0.0, 1.0)
+    cv = np.zeros(len(verts))
+    cv[nose_idx] = c * c * (3 - 2 * c)
+    return (cv[tri] * b).sum(1)
 
 
 OVERLAP_MIN = 0.2     # renk esitlemede iki gorusun de bu ortalama agirliktan (~cos^3, < 54 derece) fazla gordugu vertex'ler
@@ -613,6 +638,19 @@ def bake_views(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict
     col = (acc + np.multiply(prior_t, 1.0)[..., None] * fill) / (wsum + prior_t)[:, None]      # yumusak gecis
     if generic:
         col = keep[:, None] * col + (1.0 - keep)[:, None] * (shade[:, None] * tone[None])
+    if len(verts) == 5023:                                      # burun deligi ici: gorulmeyen kisim koyu ten
+        cav = nostril_cavity(scene, verts, vn, tri, b, nose_vertices())
+        # gorulme payi vertex'te ortalanir: delik agzinda yatik bakan gorusun gorunurlugu texel'den texel'e
+        # ziplar, texel basina karartma benekli cikiyordu
+        sk = np.clip(wsum / NOSTRIL_SEEN, 0.0, 1.0)
+        sv, cn = np.zeros(len(verts)), np.zeros(len(verts))
+        for j in range(3):
+            sv += np.bincount(tri[:, j], weights=b[:, j] * sk, minlength=len(verts))
+            cn += np.bincount(tri[:, j], weights=b[:, j], minlength=len(verts))
+        sk = ((sv / np.maximum(cn, 1e-12))[tri] * b).sum(1)
+        a = cav * (1.0 - sk * sk * (3 - 2 * sk))
+        col = (1.0 - a)[:, None] * col + a[:, None] * (NOSTRIL_DARK * mean)[None]
+        info["nostril_texels"] = int((a > 0.5).sum())
     tex = np.zeros((S, S, 3), np.float32)
     tex[rr, cc] = col
     tex = push_pull(tex, valid)
