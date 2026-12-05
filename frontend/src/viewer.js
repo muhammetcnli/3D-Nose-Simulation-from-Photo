@@ -15,15 +15,15 @@ export function heatColor(t, out, o) {
   out[o] = r; out[o + 1] = g; out[o + 2] = b;
 }
 
-const BG = 0xe9edf1;
+// Tuval saydam: arkadaki stüdyo fonu (CSS) görünür.
 
 export class Viewer {
   constructor(container) {
     this.container = container;
-    this.renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+    this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-    this.renderer.setClearColor(BG, 1);
+    this.renderer.setClearColor(0x000000, 0);
     this.renderer.autoClear = false;
     container.prepend(this.renderer.domElement);
 
@@ -44,7 +44,12 @@ export class Viewer {
     this.controls.maxDistance = 1.5;
     this.controls.enablePan = true;
     this.animator = new ViewAnimator(this.camera, this.controls);
-    this.controls.addEventListener("start", () => (this.animator.anim = null));
+    this.controls.autoRotateSpeed = 1.4;
+    this.onTurntableStop = null;
+    this.controls.addEventListener("start", () => {
+      this.animator.anim = null;
+      if (this.controls.autoRotate) { this.controls.autoRotate = false; this.onTurntableStop?.(); }
+    });
 
     this.mode = "single"; // single | side | curtain
     this.curtain = 0.5;   // 0–1, perdenin x konumu
@@ -208,7 +213,24 @@ export class Viewer {
     this.controls.enabled = mode !== "proof";   // kanıt modunda kamera fotoğrafın kamerasıdır
   }
   setCurtain(x) { this.curtain = Math.min(1, Math.max(0, x)); }
-  goTo(viewId, ms = 400) { this.animator.goTo(viewId, ms); }
+  goTo(viewId, ms = 400) {
+    if (this.controls.autoRotate) { this.controls.autoRotate = false; this.onTurntableStop?.(); }
+    this.animator.goTo(viewId, ms);
+  }
+
+  // "Sergile": model kendi etrafında yavaşça döner; kullanıcı dokununca durur.
+  setTurntable(on) {
+    // önce başın tamamı kadrajda (ölçüm yakın çekiminden çıkılır); dönüş, geçiş bitince başlar
+    if (on) this.animator.goTo("front", 600, VIEW_DISTANCE * 1.05);
+    this.controls.autoRotate = on;
+  }
+
+  // Model açılırken tek sahnelenmiş an: 45°'den öne yumuşak dönüş.
+  reveal() {
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    this.animator.goTo("right45", 0);
+    requestAnimationFrame(() => this.animator.goTo("front", 1600));
+  }
 
   // Profilde burna yakın odak: ölçüm çizgileri ve etiketleri kadraja sığar.
   focusNose(viewId = "right90", ms = 450) {

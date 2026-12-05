@@ -4,7 +4,7 @@ import * as THREE from "three";
 import { refGetter } from "./metrics.js";
 import { fmtNumber } from "./format.js";
 
-const COLOR = 0x0f6e8c;
+const COLOR = 0x3341c2;
 
 function makeLabel() {
   const canvas = document.createElement("canvas");
@@ -25,13 +25,13 @@ function setLabel(sprite, text) {
   const { canvas, tex } = sprite.userData;
   const ctx = canvas.getContext("2d");
   ctx.clearRect(0, 0, canvas.width, canvas.height);
-  ctx.font = "600 36px system-ui, Segoe UI, sans-serif";
+  ctx.font = "650 36px \"Schibsted Grotesk Variable\", system-ui, Segoe UI, sans-serif";
   const w = Math.min(canvas.width - 4, ctx.measureText(text).width + 28);
   const x = (canvas.width - w) / 2;
   ctx.fillStyle = "rgba(255,255,255,0.92)";
-  ctx.strokeStyle = "#0f6e8c"; ctx.lineWidth = 3;
+  ctx.strokeStyle = "#3341c2"; ctx.lineWidth = 3;
   ctx.beginPath(); ctx.roundRect(x, 6, w, 60, 14); ctx.fill(); ctx.stroke();
-  ctx.fillStyle = "#0b4f66"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  ctx.fillStyle = "#2a36a3"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
   ctx.fillText(text, canvas.width / 2, 38);
   tex.needsUpdate = true;
 }
@@ -50,7 +50,7 @@ export class MeasureOverlay {
     this.ptGeom = new THREE.BufferGeometry();
     this.ptGeom.setAttribute("position", new THREE.BufferAttribute(new Float32Array(8 * 3), 3));
     this.points = new THREE.Points(this.ptGeom, new THREE.PointsMaterial({
-      color: 0xd9480f, size: 7, sizeAttenuation: false, depthTest: false, transparent: true }));
+      color: 0x17212b, size: 7, sizeAttenuation: false, depthTest: false, transparent: true }));
     this.points.renderOrder = 1001;
     this.points.frustumCulled = false;
     this.labels = { nf: makeLabel(), nl: makeLabel(), len: makeLabel(), proj: makeLabel() };

@@ -3,15 +3,21 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>3D Burun Simülasyonu</title>
-    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='15' fill='%230f6e8c'/%3E%3Cpath d='M15 7 L20 20 Q16 23 12 20 Z' fill='%23fff'/%3E%3C/svg%3E" />
+    <meta name="theme-color" content="#DDE2E6" />
+    <title>Burun Simülasyonu</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%2317212B'/%3E%3Cpath d='M15 7c1 4 3 8 5.5 11.5.8 1.2-.2 2.8-1.7 2.6l-3.3-.4' fill='none' stroke='%23F4F6F7' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
   </head>
   <body>
+    <div class="studio" aria-hidden="true"></div>
+
     <header class="topbar">
-      <div class="brand">3D Burun Simülasyonu</div>
+      <div class="brand">
+        <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="9"/><path d="M15 7c1 4 3 8 5.5 11.5.8 1.2-.2 2.8-1.7 2.6l-3.3-.4"/></svg>
+        <span>Burun Simülasyonu</span>
+      </div>
       <div class="topbar-right">
         <span id="timer-badge" class="badge hidden"></span>
-        <button id="btn-new" class="ghost hidden" type="button">Yeni model</button>
+        <button id="btn-new" class="quiet hidden" type="button">Yeni model</button>
       </div>
     </header>
 
@@ -20,26 +26,35 @@
       <section id="screen-upload" class="screen">
         <div class="upload-wrap">
           <div id="sys-status" class="msg-box hidden"></div>
-          <div class="upload-head">
-            <h1>Fotoğraflarınızı yükleyin</h1>
-            <div class="btn-row">
-              <button id="btn-bulk" class="ghost" type="button" title="Birden çok dosyayı seçin; adlarına göre alanlara yerleşir">📂 Toplu seç</button>
-              <button id="btn-phone" class="ghost phone-btn" type="button">📱 Telefondan yükle</button>
+
+          <div class="upload-hero">
+            <h1>Üç fotoğraftan, kişiye özel 3D burun simülasyonu</h1>
+            <p class="lead">Ön ve iki yan çapraz fotoğraf yeterli. İyi ve eşit ışık, nötr ifade, gözlüksüz; yüz kadrajın büyük kısmını kaplasın.</p>
+            <div class="hero-actions">
+              <button id="btn-bulk" class="quiet" type="button" title="Birden çok dosya seçin; adlarına göre alanlara yerleşir">
+                <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+                Klasörden seç
+              </button>
+              <button id="btn-phone" class="quiet phone-btn" type="button">
+                <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="2.5" width="10" height="19" rx="2.5"/><path d="M11 18.5h2"/></svg>
+                Telefondan yükle
+              </button>
+              <input id="bulk-input" type="file" multiple hidden accept="image/*,.heic,.heif,video/*,.mov,.mp4" />
             </div>
-            <input id="bulk-input" type="file" multiple hidden accept="image/*,.heic,.heif,video/*,.mov,.mp4" />
           </div>
+
           <div id="bulk-report" class="msg-box warn hidden"></div>
-          <p class="lead">
-            Telefonla çekilmiş üç fotoğraf yeterli. İyi ve eşit ışık, nötr ifade, alın açık, gözlüksüz;
-            yüz kadrajın büyük bölümünü kaplasın.
-          </p>
-          <div class="slots" id="slots-required"></div>
+
+          <div class="slots slots-required" id="slots-required"></div>
+
           <details class="optional" open>
-            <summary>İsteğe bağlı: profil fotoğrafları ve video</summary>
-            <p class="hint">Profil fotoğrafları burnun doğruluğunu artırır. 5–10 saniyelik, başı sağdan sola yavaşça çeviren bir video modeli her açıdan iyileştirir.</p>
-            <div class="slots" id="slots-optional"></div>
+            <summary>Profil fotoğrafları ve video <span class="muted">isteğe bağlı</span></summary>
+            <p class="hint">Profil fotoğrafları burnun doğruluğunu artırır. Başı sağdan sola yavaşça çeviren 5–10 saniyelik bir video, modeli her açıdan iyileştirir.</p>
+            <div class="slots slots-optional" id="slots-optional"></div>
           </details>
+
           <div id="upload-errors" class="msg-box error hidden"></div>
+
           <div class="submit-row">
             <button id="btn-submit" class="primary big" type="button" disabled>3D modeli oluştur</button>
             <span id="submit-hint" class="hint">Önce üç zorunlu fotoğrafı ekleyin.</span>
@@ -51,7 +66,7 @@
       <!-- 2. İlerleme -->
       <section id="screen-progress" class="screen hidden">
         <div class="progress-wrap">
-          <h1>Model oluşturuluyor</h1>
+          <p class="progress-title">Model oluşturuluyor</p>
           <div class="big-timer" id="progress-timer">0,0 sn</div>
           <div class="progress-bar"><div id="progress-fill"></div></div>
           <ol class="steps" id="progress-steps"></ol>
@@ -65,36 +80,43 @@
       <section id="screen-viewer" class="screen hidden">
         <div class="viewer-layout">
           <div class="stage">
-            <div class="toolbar">
-              <div class="btn-group" id="view-buttons" aria-label="Standart görünümler"></div>
-              <div class="btn-group" id="light-buttons" aria-label="Işık">
-                <button type="button" data-light="photo" class="active" title="Fotoğraftaki gibi, ışıksız">Fotoğraf</button>
-                <button type="button" data-light="shape" title="Burnun şeklini gölgeyle gösterir">Şekil</button>
-              </div>
-              <div class="btn-group" id="overlay-buttons" aria-label="Katmanlar">
-                <button type="button" id="btn-measure" aria-pressed="false" title="Profilde açı ve uzunluk çizgileri">Ölçüm çizgileri</button>
-                <button type="button" id="btn-heat" aria-pressed="false" title="Öncesi ile sonrası arasındaki fark (mm)">Fark haritası</button>
-              </div>
-              <div class="btn-group" id="mode-buttons" aria-label="Karşılaştırma">
-                <button type="button" data-mode="single" class="active">Tek görünüm</button>
-                <button type="button" data-mode="side">Yan yana</button>
-                <button type="button" data-mode="curtain">Perde</button>
-                <button type="button" data-mode="proof" id="btn-proof-mode" title="Modeli fotoğrafın üstünde gör">Fotoğrafla</button>
-              </div>
-            </div>
-            <div id="proof-bar" class="proof-bar hidden">
-              <div class="btn-group" id="proof-views"></div>
-              <label class="proof-op">Model <input id="proof-opacity" type="range" min="0" max="100" value="55" /></label>
-              <button id="btn-proof-after" type="button" aria-pressed="false" class="hidden">Sonrası fotoğrafta</button>
-              <span id="proof-acc" class="proof-acc"></span>
-              <span id="proof-status" class="hint"></span>
-            </div>
             <div id="viewport">
-              <div class="vp-label left hidden" id="label-left">ÖNCESİ</div>
-              <div class="vp-label right hidden" id="label-right">SONRASI</div>
+              <div class="hud hud-top">
+                <div class="seg" id="view-buttons" role="group" aria-label="Standart görünümler"></div>
+                <div class="seg" id="mode-buttons" role="group" aria-label="Karşılaştırma">
+                  <button type="button" data-mode="single" class="active">Tek</button>
+                  <button type="button" data-mode="side">Yan yana</button>
+                  <button type="button" data-mode="curtain">Perde</button>
+                  <button type="button" data-mode="proof" id="btn-proof-mode" title="Modeli fotoğrafın üstünde gör">Fotoğrafla</button>
+                </div>
+              </div>
+
+              <div class="hud hud-side">
+                <div class="seg seg-col" id="light-buttons" role="group" aria-label="Işık">
+                  <button type="button" data-light="photo" class="active" title="Fotoğraftaki gibi, ışıksız">Fotoğraf</button>
+                  <button type="button" data-light="shape" title="Burnun şeklini gölgeyle gösterir">Şekil</button>
+                </div>
+                <div class="seg seg-col" id="overlay-buttons" role="group" aria-label="Katmanlar">
+                  <button type="button" id="btn-measure" aria-pressed="false" title="Profilde açı ve uzunluk çizgileri">Ölçüm</button>
+                  <button type="button" id="btn-heat" aria-pressed="false" title="Öncesi ile sonrası arasındaki fark (mm)">Fark</button>
+                  <button type="button" id="btn-turntable" aria-pressed="false" title="Modeli yavaşça kendi etrafında döndür">Sergile</button>
+                </div>
+              </div>
+
+              <div id="proof-bar" class="hud proof-bar hidden">
+                <div class="seg" id="proof-views" role="group" aria-label="Fotoğraf"></div>
+                <label class="proof-op">Model <input id="proof-opacity" type="range" min="0" max="100" value="55" /></label>
+                <button id="btn-proof-after" type="button" aria-pressed="false" class="hidden">Sonrası fotoğrafta</button>
+                <span id="proof-acc" class="proof-acc"></span>
+                <span id="proof-status" class="hint"></span>
+              </div>
+
+              <div class="vp-label left hidden" id="label-left">Öncesi</div>
+              <div class="vp-label right hidden" id="label-right">Sonrası</div>
               <div class="vp-label single hidden" id="label-single"></div>
-              <div class="curtain-handle hidden" id="curtain-handle"><span>⟷</span></div>
-              <div class="vp-hint">Sürükleyerek döndürün · tekerlekle yakınlaştırın</div>
+              <div class="curtain-handle hidden" id="curtain-handle"><span aria-hidden="true">
+                <svg viewBox="0 0 24 24"><path d="M9 6l-5 6 5 6M15 6l5 6-5 6"/></svg></span></div>
+              <div class="vp-hint" id="vp-hint">Sürükleyerek döndürün, tekerlekle yakınlaştırın</div>
               <div class="heat-legend hidden" id="heat-legend">
                 <span>Fark</span><div class="heat-bar"></div>
                 <div class="heat-ticks"><span>0</span><span>1</span><span>2</span><span>3</span><span>4+ mm</span></div>
@@ -106,15 +128,15 @@
             <div class="panel-head">
               <h2>Burun araçları</h2>
               <div class="btn-row">
-                <button id="btn-undo" type="button" title="Geri al (Ctrl+Z)" disabled>↶ Geri al</button>
-                <button id="btn-reset" type="button" disabled>Tümünü sıfırla</button>
+                <button id="btn-undo" class="quiet sm" type="button" title="Geri al (Ctrl+Z)" disabled>Geri al</button>
+                <button id="btn-reset" class="quiet sm" type="button" disabled>Sıfırla</button>
               </div>
             </div>
             <div id="tool-list"></div>
 
             <div class="panel-section hidden" id="presets-section">
               <h3>Hazır şablonlar</h3>
-              <div class="btn-wrap" id="presets"></div>
+              <div class="chips" id="presets"></div>
             </div>
 
             <div class="panel-section hidden" id="metrics-section">
@@ -129,11 +151,11 @@
                 <input id="export-prefix" type="text" placeholder="ör. kisi1" maxlength="40" autocomplete="off" />
               </label>
               <div class="btn-col">
-                <button id="btn-export-glb" type="button">Modeli indir (GLB, dokulu, düzenlenmemiş)</button>
-                <button id="btn-export-json" type="button">Değişiklikleri indir (JSON)</button>
+                <button id="btn-export-glb" class="quiet" type="button">Modeli indir <span class="muted">GLB, düzenlenmemiş</span></button>
+                <button id="btn-export-json" class="quiet" type="button">Değişiklikleri indir <span class="muted">JSON</span></button>
                 <div class="btn-row">
-                  <button id="btn-pafta-png" type="button">Pafta indir (PNG)</button>
-                  <button id="btn-pafta-print" type="button">Pafta yazdır / PDF</button>
+                  <button id="btn-pafta-png" class="quiet" type="button">Pafta PNG</button>
+                  <button id="btn-pafta-print" class="quiet" type="button">Pafta yazdır / PDF</button>
                 </div>
               </div>
             </div>
