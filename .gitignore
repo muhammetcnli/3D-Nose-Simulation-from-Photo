@@ -15,7 +15,7 @@ out/
 *.glb
 
 # Yüz fotoğrafları kişisel veri (CLAUDE.md). Daha önce eklenmiş data/test-biz dosyaları
-git'te izlenmeye devam eder; bu satır sadece YENİ dosyaların eklenmesini engeller.
+# git'te izlenmeye devam eder; bu satır sadece YENİ dosyaların eklenmesini engeller.
 data/
 
 # Diğer
