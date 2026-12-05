@@ -65,7 +65,7 @@ v = fy · x_cam.y / x_cam.z + cy     (görüntü y'si aşağı)
 ```
 - Önden çekimde yaklaşık değerler `R ≈ diag(1, -1, -1)`, `t ≈ (0, 0, 0.4…0.6)`.
 - `fx = fy = f` (piksel cinsinden). Başlangıç değeri EXIF'teki 35 mm eşdeğer odaktan (`FocalLengthIn35mmFilm`, tag 41989) gelir:
-  `f = f35 · sqrt(W² + H²) / 43.27`. EXIF yoksa `f = 1.2 · max(W, H)` alınır.
+  `f = f35 · sqrt(W² + H²) / 43.27`. EXIF yoksa (ör. WhatsApp'tan geçmiş fotoğraf) telefon ana kamerası varsayılır: `f35 = 26 mm`, 3:4 görüntüde `f ≈ 0.75 · max(W, H)`. Bu durumda rapora bir uyarı düşer. Eski varsayılan `1.2 · max` (≈ 41 mm), ekip fotoğraflarında kamera mesafesini %60 uzak buluyordu (35 cm yerine 55 cm).
   Test verisinde (iPhone, 3024×4032) `f35 = 26` → `f ≈ 3028 px`. Görüntü küçültülürse `f` de aynı oranla ölçeklenir.
 - `cx, cy` görüntü merkezidir. Ölçek tutarlılığı için iç göz köşeleri (endokantiyon) arası mesafe `report.json`'a yazılır (beklenen aralık 28–38 mm).
 

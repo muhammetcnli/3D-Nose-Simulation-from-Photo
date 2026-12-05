@@ -39,6 +39,9 @@ except ImportError:  # pragma: no cover
     pass
 
 MAX_SIDE = 1600
+# EXIF yoksa (WhatsApp vb. siler) odak: telefon ana kamerası ~26 mm eşdeğer → f = 26·√(W²+H²)/43.27 ≈ 0.75·max(W, H)
+# (3:4). Eski 1.2·max ≈ 41 mm eşdeğerdi: f %60 fazla → kamera uzakta, perspektif zayıf, burun şekli bozuluyordu.
+DEFAULT_F35_MM = 26.0
 VIEW_YAW = {"front": 0.0, "right45": 45.0, "left45": -45.0, "right90": 90.0, "left90": -90.0}
 VIEW_TR = {"front": "Ön", "right45": "Sağ 45°", "left45": "Sol 45°", "right90": "Sağ profil", "left90": "Sol profil"}
 REQUIRED = ("front", "right45", "left45")
@@ -78,15 +81,19 @@ MP_MODEL_URLS = {
 _GL2CV = np.diag([1.0, -1.0, -1.0])
 
 
-def focal_from_exif(img: Image.Image, w: int, h: int) -> float:
-    """f = f35 · sqrt(W²+H²) / 43.27 (docs 3.2). EXIF yoksa 1.2 · max(W, H). w, h: orijinal boyut."""
+def exif_f35(img: Image.Image) -> float | None:
+    """EXIF'teki 35 mm eşdeğer odak (FocalLengthIn35mmFilm), yoksa None."""
     try:
         f35 = img.getexif().get_ifd(0x8769).get(41989)
     except Exception:
         f35 = None
-    if f35:
-        return float(f35) * float(np.hypot(w, h)) / 43.27
-    return 1.2 * max(w, h)
+    return float(f35) if f35 else None
+
+
+def focal_from_exif(img: Image.Image, w: int, h: int) -> float:
+    """f = f35 · sqrt(W²+H²) / 43.27 (docs 3.2). EXIF yoksa f35 = DEFAULT_F35_MM (telefon ana kamerası,
+    3:4'te ≈ 0.75 · max(W, H)). w, h: orijinal boyut."""
+    return (exif_f35(img) or DEFAULT_F35_MM) * float(np.hypot(w, h)) / 43.27
 
 
 def load_image(path: str | Path, max_side: int = MAX_SIDE) -> tuple[np.ndarray, float]:
@@ -139,6 +146,7 @@ class ViewData:
     face_frac: float | None = None
     warnings: list = field(default_factory=list)
     source: str = ""
+    focal_exif: bool = True                              # odak EXIF'ten mi (yoksa DEFAULT_F35_MM varsayıldı)
 
     @property
     def f(self) -> float:
@@ -272,6 +280,8 @@ class Preprocessor:
         H, W = img.shape[:2]
         K = np.array([[f, 0, W / 2], [0, f, H / 2], [0, 0, 1]], dtype=np.float64)
         vd = ViewData(name=name, image=img, K=K, source=str(path))
+        with Image.open(path) as im:
+            vd.focal_exif = exif_f35(im) is not None
         mp_img = self._mp.Image(image_format=self._mp.ImageFormat.SRGB, data=np.ascontiguousarray(img))
 
         # segmentasyon: önce tüm görüntü, sonra baş bölgesi kırpılıp tekrar (model 256x256 çalışır; kırpınca
@@ -420,6 +430,11 @@ class Preprocessor:
         views = {n: self.process_view(n, p) for n, p in images.items() if n in VIEW_YAW}
         warnings: list[str] = []
         _fix_labels(views, warnings)
+        no_exif = [VIEW_TR[n] for n, v in views.items() if not v.focal_exif]
+        if no_exif:
+            warnings.append(("Fotoğraflarda" if len(no_exif) == len(views) else ", ".join(no_exif) + " fotoğrafında")
+                            + f" EXIF yok (ör. WhatsApp'tan geçmiş); odak için telefon ana kamerası "
+                            f"({DEFAULT_F35_MM:.0f} mm) varsayıldı. En iyi sonuç için orijinal fotoğrafları yükleyin.")
         for v in views.values():
             warnings.extend(v.warnings)
         fatal = None
