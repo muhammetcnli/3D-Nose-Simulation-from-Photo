@@ -72,12 +72,9 @@ def find_refs_template(v: np.ndarray, masks: dict, lmk3d: dict[int, np.ndarray])
     c = band(mid, na[1] + 5 * MM, na[1] + 30 * MM)
     r["glabella"] = int(c[np.argmax(v[c, 2])])
 
-    # Dis profil: +-2 mm y komsulugundaki en one cikan noktadan 2 mm'den fazla geride kalan orta hat
-    # vertex'leri elenir (agiz ici, burun deligi).
+    # Dis profil (agiz ici, burun deligi elenir)
     def profile(cand: np.ndarray) -> np.ndarray:
-        y, z = v[cand, 1], v[cand, 2]
-        keep = [z[k] >= z[np.abs(y - y[k]) < 2 * MM].max() - 2 * MM for k in range(len(cand))]
-        return cand[np.asarray(keep, bool)]
+        return _outer_profile(v, cand)
 
     # subnasale: pronasale ile ust dudak arasinda dis profilin en icteki noktasi
     lip_y = lmk3d[0][1]                                  # MP 0: ust dudak ortasi
@@ -118,6 +115,45 @@ def find_refs_template(v: np.ndarray, masks: dict, lmk3d: dict[int, np.ndarray])
 
 def load_refs() -> dict[str, int]:
     return json.loads(NOSE_REFS_JSON.read_text(encoding="utf-8"))
+
+
+def _outer_profile(v: np.ndarray, cand: np.ndarray) -> np.ndarray:
+    """Orta hat adaylarindan dis profil: +-2 mm y komsulugundaki en on noktadan 2 mm'den geride kalanlar elenir."""
+    y, z = v[cand, 1], v[cand, 2]
+    keep = [z[k] >= z[np.abs(y - y[k]) < 2 * MM].max() - 2 * MM for k in range(len(cand))]
+    return cand[np.asarray(keep, bool)]
+
+
+def person_refs(v: np.ndarray, refs: dict[str, int]) -> dict[str, int]:
+    """Kisinin mesh'inde subnasale ve columella'yi yeniden bulur (digerleri sabit indeks).
+
+    Sablondaki "orta hattin en geri noktasi" tanimi, ust dudagi geriye yatik kisilerde subnasale'yi dudagin
+    ortasina kaydirir (burun-dudak acisi 150-160 cikar). Burada fotograftaki tanim kullanilir: pronasale ile
+    labrale_sup arasindaki dis profilin, ikisini birlestiren kirise en derin noktasi. Bulunamazsa sabit indeksler.
+    """
+    r = dict(refs)
+    try:
+        pr, ls = v[refs["pronasale"]], v[refs["labrale_sup"]]
+        mid = np.nonzero((np.abs(v[:, 0]) < 2 * MM) & (v[:, 2] > 0.02))[0]
+        c = _outer_profile(v, mid[(v[mid, 1] < pr[1] - 2 * MM) & (v[mid, 1] > ls[1] + 1 * MM)])
+        d = (ls - pr)[1:]
+        n = np.array([d[1], -d[0]]) / np.linalg.norm(d)        # kirise dik (y, z)
+        if n[1] > 0:                                           # geriye (yuze) baksin
+            n = -n
+        depth = (v[c, 1:] - pr[1:]) @ n
+        if not len(c) or depth.max() < 0.5 * MM:
+            return r
+        sn = int(c[np.argmax(depth)])
+        # columella: subnasale-pronasale arasinda alt profil (z diliminde en dusuk y), z'de ortada
+        s = v[sn]
+        c = mid[(v[mid, 2] > s[2] + 1 * MM) & (v[mid, 2] < pr[2] - 1 * MM) & (v[mid, 1] > s[1]) & (v[mid, 1] < pr[1])]
+        c = c[np.abs(v[c, 2] - (s[2] + 0.5 * (pr[2] - s[2]))) < 1.5 * MM]
+        if not len(c):
+            return r
+        r["subnasale"], r["columella"] = sn, int(c[np.argmin(v[c, 1])])
+    except (KeyError, ValueError, IndexError):
+        return dict(refs)
+    return r
 
 
 # ----------------------------------------------------------------------------- agirliklar

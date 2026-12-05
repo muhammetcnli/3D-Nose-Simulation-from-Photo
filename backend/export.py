@@ -35,7 +35,9 @@ def write_glb(path: Path, verts: np.ndarray, uvd: dict, texture_rgb: np.ndarray)
 
 
 def tools_json(verts: np.ndarray, faces: np.ndarray, masks: dict, refs: dict[str, int], uvd: dict) -> dict:
-    """tools.json icerigi. Referans konumlari kisinin kendi mesh'inden okunur."""
+    """tools.json icerigi. Referans konumlari kisinin kendi mesh'inden okunur; subnasale / columella kisinin
+    profilinde yeniden bulunur (tools.person_refs)."""
+    refs = tools.person_refs(verts, refs)
     fi = uvd["flame_index"]
     first = {}                                       # FLAME indeksi -> ilk GLB vertex'i
     for g, i in enumerate(fi.tolist()):
