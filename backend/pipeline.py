@@ -176,7 +176,8 @@ def run(job_dir: str, images: dict[str, str], progress_cb) -> dict:
                      "intercanthal_mm": round(res.intercanthal_mm, 1),
                      # kulak ve kafanın arkası bu kadar geriye kaydırıldı (fit.HEAD_DEPTH_*; 0 = düzeltme yok)
                      "head_depth_mm": round(float(getattr(res, "head_depth_mm", 0.0)), 1),
-                     "head_depth_req_mm": round(float(getattr(res, "head_depth_req_mm", 0.0)), 1)},
+                     "head_depth_req_mm": round(float(getattr(res, "head_depth_req_mm", 0.0)), 1),
+                     "scalp_mm": round(float(getattr(res, "scalp_mm", 0.0)), 1)},
         "nose": None if nres is None else {
             "silhouette_err_mm": {n: {"flame": round(a, 2), "nose": round(b, 2)}
                                   for n, (a, b) in nres.silhouette_err_mm.items()},

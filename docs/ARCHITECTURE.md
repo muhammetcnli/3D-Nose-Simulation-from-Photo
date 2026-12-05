@@ -245,7 +245,14 @@ Bu yüzden sıra önemli değildir. Başka araç aktif değilken ağırlığı 1
    15 mm'de doğrusal geçiş; en büyük kenar gerilmesi ×2.5'i geçerse kaydırma küçültülür). Yüz maskesi
    (burun, landmark'lar, çene hattı) ve kulak memesinin altındaki boyun birebir aynı kalır: burun ve fit hataları
    değişmez. İki yan 10 mm'den fazla ayrışırsa (profil kamera duruşu şüpheli) düzeltme yapılmaz.
-5. Alttan görüş (`alt`, isteğe bağlı): fit'e girmez (5 görüşlü sonuç birebir aynı kalır). Fit bittikten sonra kamerası
+5. Saç hacmi (kafatası kabuğu, `SCALP_*`): FLAME saçsız kafatasıdır, doku saçı yüzeye boyar; fotoğrafta saç tepede
+   ve arkada 2–3 cm dışarıda, model basık ve uzun görünüyordu. Fit'ten sonra 90° fotoğraflarda kulak merkezinden
+   çıkan ışınlarla (3° kutular, arka yataydan alnın önüne) baş maskesinin (saç ∪ yüz derisi) yarıçapı modelin siluet
+   yarıçapıyla karşılaştırılır. Fark, kafatası vertex'lerine sagital düzlemde kulak merkezinden dışarı uygulanır
+   (−30…+45 mm, iki görüşün ortalaması, yüzeyde Laplace yumuşatma). Ağırlık yüz maskesinden 2 cm, kulaklardan ve
+   boyundan 1.5 cm uzakta, kulak merkezi hizasının üstünde 1: yüz, burun, kulak ve boyun birebir aynı kalır.
+   `report.json` → `accuracy.scalp_mm` (en büyük kaydırma), `views[].ear.scalp` (görüş başına önce / sonra medyan fark).
+6. Alttan görüş (`alt`, isteğe bağlı): fit'e girmez (5 görüşlü sonuç birebir aynı kalır). Fit bittikten sonra kamerası
    son mesh sabitken burun dışı landmark'larla PnP'den bulunur (odak ortak `log f` ölçeğiyle; hata 20 px@1600'ü
    geçerse görüş atılır). Sonuç dizilerinin sonuna eklenir, `reproj_px_mean` ortalamasına girmez. Doku bu fotoğraftan
    burun altını, çene altını alır.
@@ -283,9 +290,16 @@ Bu yüzden sıra önemli değildir. Başka araç aktif değilken ağırlığı 1
    bulaşıyordu. Artık:
    - Kulak ve boyun fotoğraftan renk almaz. Yüz kenarının ten rengiyle (kulak çevresindeki yanak texel'leri,
      parlaklığın %50–90 dilimi: sakal, gölge ve parlama dışarıda) 10 mm yumuşak geçişle doldurulur.
-   - Kulağın 35–50 mm çevresinde, yüz maskesinin dışında kalan yerlerde fotoğraftaki ten pikselleri (seg yüz/vücut
+   - Kulağın 55–75 mm çevresinde, yüz maskesinin dışında kalan yerlerde fotoğraftaki ten pikselleri (seg yüz/vücut
      derisi) kendi rengi yerine bu ten rengini verir. Saç pikselleri kendi rengini verir, kıyafet ve arka plan
-     hiç renk vermez.
+     hiç renk vermez. Ten rengine dönüş yalnız kulağın dibindeki ~1 cm'lik bantta (`GENERIC_EAR_SKIN`); bandın
+     dışında ten pikseli renk vermez, bölge üstteki / arkadaki saçtan mesh dolgusuyla tamamlanır (kısa kesimde kafa
+     derisi seg'de ten görünür, kulak çevresi kel bir hale gibi boyanıyordu). Bölge 55–75 mm: kayık fit'te fotoğraf
+     kulağı model kulağının 2–4 cm arkasına düşüyor, daha dar bölgede geçiş bandına turuncu leke olarak boyanıyordu.
+   - Saç dolgusu: saç bölgesinde zayıf (eğik açılı) gözlem dolguya yenilir (`HAIR_PRIOR`), dolgu yüz teni yerine iyi
+     görülen saçın medyan renginde (gri-kahve lekeler yok); kişi maskesinin bulanık kuyruğu siluet kenarında sert
+     kapıyla kesilir (arka plan rengi sızmasın). Hiçbir fotoğrafın iyi görmediği saça, iyi görülen saçtan alınan
+     parlaklık detayı UV'de döşenir (`HAIR_DETAIL_*`, uydurma): kafanın arka-üstü kask gibi pürüzsüz kalmaz.
    - Yüz maskesi, alın ve kafanın tepesi değişmez. Burun texel'leri ve render'daki burun pikselleri bire bir aynıdır.
    - Ten dolgusu düz renk değil, gölgeli: görüntüleyici dokuyu ışıksız çizdiği için düz kulak karton gibi duruyordu.
      Önden-yukarıdan ışık (Lambert, `GENERIC_LIGHT`) × ortam gölgesi (AO, vertex başına 48 ışın, 3 cm) pişirilir;

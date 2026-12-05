@@ -33,14 +33,17 @@ export class ToolPanel {
         <input id="tool-${t.id}" type="range" min="${t.min}" max="${t.max}" step="${t.step ?? 0.1}" value="0" />
         <div class="tool-scale">
           <span>${fmtValue(t.min, unit)}</span>
-          <span class="tool-view">${viewLabel ? "Görünüm: " + viewLabel : ""}</span>
+          ${viewLabel ? `<button type="button" class="tool-view" title="Kamerayı bu araç için önerilen görünüme al">Görünüm: ${viewLabel}</button>` : "<span></span>"}
           <span>${fmtValue(t.max, unit)}</span>
         </div>`;
       const input = row.querySelector("input");
-      const focusTool = () => {
+      // Kaydırıcı kamerayı oynatmaz: kullanıcının yakınlaştırdığı kadraj korunur. Önerilen görünüm (F7)
+      // aracın altındaki "Görünüm: …" düğmesiyle istenince açılır.
+      const focusTool = () => this.setActive(t.id);
+      row.querySelector("button.tool-view")?.addEventListener("click", () => {
         this.setActive(t.id);
-        if (t.view) this.viewer.goTo(t.view);          // F7: araca göre görünüm
-      };
+        this.viewer.goTo(t.view);
+      });
       input.addEventListener("pointerdown", focusTool);
       input.addEventListener("focus", focusTool);
       input.addEventListener("input", () => {

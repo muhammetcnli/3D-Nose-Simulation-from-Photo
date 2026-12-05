@@ -84,7 +84,16 @@ HEAD_DEPTH_RAMP_Z = (0.0, -0.035)     # m, şablon z: önünde kaydırma yok (la
 HEAD_DEPTH_RAMP_Y = (-0.075, -0.04)   # m, şablon y: altında yok (çene açısı hizası), üstünde tam (kulak memesi -0.037)
 HEAD_DEPTH_RAMP_FACE = 0.015          # m: yüz maskesinden bu uzaklıkta tam, arası doğrusal (kulağın %90'ı ≥ 0.77 ağırlık;
                                       # smoothstep 10 mm'de 19 mm kaydırma kenarı ×3.7 geriyordu, bu ×2.3)
-HEAD_DEPTH_MAX_STRETCH = 2.5          # kaydırmadan sonra en uzun / en kısa kenar oranı bunu geçerse kaydırma küçültülür
+HEAD_DEPTH_MAX_STRETCH = 2.5
+# Sac hacmi (kafatasi kabugu): FLAME sacsiz kafatasidir, doku saci yuzeye boyar; fotografta sac tepede / arkada 2-3 cm
+# daha disarida, model basik ve uzun gorunuyordu. 90° fotograflarda bas maskesi (sac ∪ yuz derisi) ile modelin siluet
+# yaricapi, kulak merkezinden cikan isinlarla aci aci karsilastirilir; fark kafatasi yuzeyine (sagital duzlemde, kulak
+# merkezinden disari) yumusatilarak uygulanir. Yuz, kulak, boyun ve kulak hizasinin alti degismez.
+SCALP_BIN_DEG = 3.0                 # aci kutusu
+SCALP_ANGLES = (-10.0, 165.0)       # derece: 0 = tam arka (yatay), 90 = tepe, 180 = on
+SCALP_RANGE_M = (-0.03, 0.045)      # kaydirma siniri (iceri, disari)
+SCALP_VIEW_MAX_M = 0.04             # bir gorusun medyan |farki| bunu asarsa (poz / maske suphesi) kullanilmaz
+SCALP_SMOOTH_ITERS = 20             # yuzey uzerinde Laplace yumusatma          # kaydırmadan sonra en uzun / en kısa kenar oranı bunu geçerse kaydırma küçültülür
 
 def _rodrigues(r):
     """axis-angle (..., 3) → dönüş matrisi (..., 3, 3), torch, türevlenebilir."""
@@ -205,6 +214,74 @@ def _oval_points(R: np.ndarray, t: np.ndarray, front: bool) -> list[tuple[int, s
 
 _EAR_BACK = None
 _HEAD_BACK_W = None
+_SCALP_W = None
+
+
+def _scalp_weights() -> np.ndarray:
+    """(5023,) sac kabugu agirligi: yuz maskesinden 2 cm, kulaklardan 1.5 cm uzakta, kulak merkezi hizasinin ustunde 1."""
+    global _SCALP_W
+    if _SCALP_W is None:
+        fl = get_flame()
+        v = fl.v_template
+        from scipy.spatial import cKDTree
+        sm = lambda x: (lambda c: c * c * (3 - 2 * c))(np.clip(x, 0.0, 1.0))
+        ears = np.concatenate([fl.masks["left_ear"], fl.masks["right_ear"]])
+        d_face = cKDTree(v[fl.masks["face"]]).query(v)[0]
+        d_ear = cKDTree(v[ears]).query(v)[0]
+        d_neck = cKDTree(v[fl.masks["neck"]]).query(v)[0]
+        cy = float(v[ears, 1].mean())
+        _SCALP_W = (sm(d_face / 0.02) * sm(d_ear / 0.015) * sm(d_neck / 0.015)
+                    * sm((v[:, 1] - (cy - 0.03)) / 0.03))
+    return _SCALP_W
+
+
+def _vertex_adjacency(faces: np.ndarray, n: int):
+    from scipy.sparse import coo_matrix
+    e = np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]])
+    e = np.concatenate([e, e[:, ::-1]])
+    A = coo_matrix((np.ones(len(e)), (e[:, 0], e[:, 1])), shape=(n, n)).tocsr()
+    A.data[:] = 1.0
+    deg = np.asarray(A.sum(1)).ravel()
+    return A, np.maximum(deg, 1.0)
+
+
+def scalp_gap(view, verts: np.ndarray, K: np.ndarray, R: np.ndarray, t: np.ndarray, c3: np.ndarray):
+    """90° fotografta bas (sac ∪ yuz derisi) siluet yaricapi − modelinki (m), aci kutusu basina; vertex acilari.
+
+    Donus (gap_m (B,) nan = yok, vertex basina kutu indeksi (V,) -1 = aralik disi) ya da None."""
+    from backend.preprocess import SEG_FACE, SEG_HAIR
+    if getattr(view, "seg", None) is None or view.facing_left is None:
+        return None
+    mask = np.isin(view.seg, (SEG_HAIR, SEG_FACE))
+    H, W = mask.shape
+    back = 1.0 if view.facing_left else -1.0                   # burun solda ise kafanin arkasi +x
+    P = verts.astype(np.float64) @ R.T + t
+    u = K[0, 0] * P[:, 0] / P[:, 2] + K[0, 2]
+    y = K[1, 1] * P[:, 1] / P[:, 2] + K[1, 2]
+    c = R @ c3 + t
+    cu, cv, zc = K[0, 0] * c[0] / c[2] + K[0, 2], K[1, 1] * c[1] / c[2] + K[1, 2], c[2]
+    phi = np.degrees(np.arctan2(-(y - cv), back * (u - cu)))
+    r_v = np.hypot(u - cu, y - cv)
+    a0, a1 = SCALP_ANGLES
+    B = int(np.ceil((a1 - a0) / SCALP_BIN_DEG))
+    k = np.floor((phi - a0) / SCALP_BIN_DEG).astype(int)
+    k[(k < 0) | (k >= B)] = -1
+    r_m = np.full(B, np.nan)
+    for b in range(B):
+        sel = k == b
+        if sel.any():
+            r_m[b] = r_v[sel].max()
+    ang = np.radians(a0 + (np.arange(B) + 0.5) * SCALP_BIN_DEG)
+    rs = np.arange(0.0, 2.0 * np.nanmax(r_m), 1.0)
+    px = cu + back * np.cos(ang)[:, None] * rs[None]
+    py = cv - np.sin(ang)[:, None] * rs[None]
+    ins = (px >= 0) & (px < W) & (py >= 0) & (py < H)
+    hit = np.zeros_like(ins)
+    hit[ins] = mask[py[ins].astype(int), px[ins].astype(int)]
+    r_p = np.where(hit.any(1), np.where(hit, rs[None], -1.0).max(1), np.nan)
+    g = r_p - r_m
+    gm = np.array([np.nanmedian(g[max(0, b - 2):b + 3]) if np.isfinite(g[b]) else np.nan for b in range(B)])
+    return gm * zc / K[0, 0], k
 
 
 def _head_back_weights() -> np.ndarray:
@@ -315,6 +392,7 @@ class FitResult:
                                               # (fotoğraf − model, + : fotoğraftaki kulak daha geride), önce / sonra
     head_depth_mm: float = 0.0                # kulak ve kafanın arkasının geriye kaydırılma miktarı (_head_back_weights)
     head_depth_req_mm: float = 0.0            # kulak farkının istediği; gerilme sınırı (HEAD_DEPTH_MAX_STRETCH) küçültmüş olabilir
+    scalp_mm: float = 0.0                     # sac kabugunun en buyuk kaydirmasi (mm, SCALP_*)
 
 
 def fit(views: dict, steps_rigid: int = STEPS_RIGID, steps_shape: int = STEPS_SHAPE,
@@ -618,6 +696,47 @@ def fit(views: dict, steps_rigid: int = STEPS_RIGID, steps_shape: int = STEPS_SH
         for n in ear_sel:
             ear_info[n]["d_mm"] = round(ear_gap_mm(n, vs), 1)
 
+    # ---- 6) sac hacmi (bkz. SCALP_*): kafatasi kabugu 90° fotograflardaki bas siluetine
+    scalp_info = {}
+    w_s = _scalp_weights()
+    ears = np.concatenate([fl.masks["left_ear"], fl.masks["right_ear"]])
+    c3 = np.array([0.0, float(verts[ears, 1].mean()), float(verts[ears, 2].mean())])
+    per = []
+    for i, n in enumerate(names):
+        if n not in prof_views:
+            continue
+        r = scalp_gap(views[n], verts, Ks[i], Rs[i], ts[i], c3)
+        if r is None:
+            continue
+        gm, k = r
+        med = float(np.nanmedian(np.abs(gm))) if np.isfinite(gm).any() else np.inf
+        scalp_info[n] = {"median_mm": round(med * 1000, 1), "used": med <= SCALP_VIEW_MAX_M}
+        if med <= SCALP_VIEW_MAX_M:
+            per.append(np.where(k >= 0, gm[np.clip(k, 0, len(gm) - 1)], np.nan))
+    scalp_mm = 0.0
+    if per:
+        import warnings
+        with warnings.catch_warnings():                      # hicbir gorusun kapsamadigi vertex: nan -> 0
+            warnings.simplefilter("ignore", RuntimeWarning)
+            d = np.nanmean(np.stack(per), 0)
+        d = np.clip(np.nan_to_num(d, nan=0.0), *SCALP_RANGE_M) * w_s
+        A, deg = _vertex_adjacency(np.asarray(fl.faces), len(verts))
+        for _ in range(SCALP_SMOOTH_ITERS):
+            d = (0.5 * d + 0.5 * (A @ d) / deg) * (w_s > 0)
+        d *= w_s
+        dirv = verts.astype(np.float64) - c3
+        dirv[:, 0] = 0.0                                     # sagital duzlemde: kafa genisligi degismez
+        dirv /= np.maximum(np.linalg.norm(dirv, axis=1, keepdims=True), 1e-9)
+        verts += (d[:, None] * dirv).astype(np.float32)
+        scalp_mm = float(np.abs(d).max() * 1000)
+        for i, n in enumerate(names):
+            if n in scalp_info:
+                r = scalp_gap(views[n], verts, Ks[i], Rs[i], ts[i], c3)
+                if r is not None and np.isfinite(r[0]).any():
+                    scalp_info[n]["after_median_mm"] = round(float(np.nanmedian(np.abs(r[0]))) * 1000, 1)
+    for n, si in scalp_info.items():
+        ear_info.setdefault(n, {})["scalp"] = si
+
     names = list(names)
     for n, v in extra.items():
         cam = _pose_extra(fl, verts, v, float(torch.exp(log_f.detach())))
@@ -635,7 +754,7 @@ def fit(views: dict, steps_rigid: int = STEPS_RIGID, steps_shape: int = STEPS_SH
     return FitResult(vertices=verts, beta=b, psi=p, view_names=list(names), K=np.array(Ks), R=np.array(Rs),
                      t=np.array(ts), reproj_px=np.array(err, dtype=np.float32), intercanthal_mm=ic,
                      timings=timings, warnings=warnings, oval_px=np.array(oerr, dtype=np.float32), ear=ear_info,
-                     head_depth_mm=shift, head_depth_req_mm=shift_req)
+                     head_depth_mm=shift, head_depth_req_mm=shift_req, scalp_mm=scalp_mm)
 
 
 EXTRA_REPROJ_MAX = 20.0   # px @1600: ek görüşte (alttan) burun dışı landmark'ların PnP hatası bundan büyükse kullanılmaz

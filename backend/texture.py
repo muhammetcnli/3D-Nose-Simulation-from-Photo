@@ -53,7 +53,7 @@ AGREE_LO, AGREE_HI = 0.70, 0.82
 GENERIC_MASKS = ("left_ear", "right_ear", "neck", "boundary")
 GENERIC_RAMP = 0.010        # m: kulak / boyun maskesinden bu uzaklikta fotograf tam
 GENERIC_FACE_RAMP = 0.010   # m: yuz maskesinden bu uzaklikta (disari) ten pikselleri tamamen ten rengine
-GENERIC_SIDE = (0.035, 0.050)  # m: kulaga bu uzakliga kadar kafanin yani (ten -> ten rengi), sonrasi fotograf (alin, tepe)
+GENERIC_SIDE = (0.055, 0.075)  # m: kulaga bu uzakliga kadar kafanin yani (ten -> ten rengi), sonrasi fotograf (alin, tepe)
 GENERIC_TONE_BAND = 0.06    # m: ten rengi kulaklara bu uzakliktaki yuz texel'lerinden (yanak, sakal / golge eleniyor)
 GENERIC_TONE_Q = (0.5, 0.9) # parlaklik yuzdelikleri: sakal / golge (koyu) ve parlama disarida
 SEG_HAIR, SEG_BODY, SEG_FACE = 1, 2, 3   # preprocess.SEG_* (seg_masks PNG degerleri)
@@ -61,6 +61,19 @@ SEG_HAIR, SEG_BODY, SEG_FACE = 1, 2, 3   # preprocess.SEG_* (seg_masks PNG deger
 # ustundeyse o kulak ten rengine boyanmaz, fotograf rengini (sac) korur. Karar kulak basina: kisa sacli birinde
 # kulak ust kenarina kayan birkac sac pikseli (eski "kulakta sac teli" sorunu) karari degistirmez.
 GENERIC_EAR_HAIR = 0.5
+# Kafanin yaninda (yuz maskesi disi) fotograftaki ten yalniz kulagin dibindeki ince bantta ten rengine doner; bandin
+# disinda ten pikseli hic renk vermez, bolge ustteki / arkadaki sactan mesh dolgusuyla tamamlanir. Kisa kesimde
+# (fade) kafa derisi seg'de ten gorunur; eskiden kulak cevresi 3-5 cm kel bir hale gibi bej boyaniyordu.
+GENERIC_EAR_SKIN = (0.006, 0.014)    # m: kulaga bu uzakliga kadar ten tam, sonra yumusakca sifir
+# Hicbir fotografin iyi gormedigi sac (kafanin arka-ustu) mesh dolgusuyla puruzsuz, kask gibi boyaniyordu: dolgu payi
+# kadar, fotografin iyi gordugu sactan alinan ince doku (yuksek frekans) UV'de dosenir. Uydurma; renk dolgudan gelir.
+HAIR_DETAIL_SIGMA = 3.0              # px (2048 doku): yuksek gecirgen ayrimi
+HAIR_DETAIL_PATCH = 192              # px: kaynak yama kenari
+HAIR_DETAIL_GAIN = 1.0
+# Sac bolgesinde zayif (egik acili, siluet kenarinda) gozlem dolguya yenilir; dolgunun varsayilani yuz teni degil,
+# iyi gorulen sacin medyan rengi (yoksa sac + ten karisimi gri-kahve lekeler).
+HAIR_PRIOR = 0.005                   # PRIOR yerine sac texel'lerinde (wsum bunun ~3 katini gecince fotograf baskin)
+HAIR_KNOWN_MIN = 0.005               # sac vertex'i dolguda "bilinen" sayilmak icin en az agirlik
 # Ten dolgusuna pisirilen golge: goruntuleyici dokuyu isiksiz cizer (isik fotograftan gelir), duz renkli kulak ve
 # boyun kartondan kesilmis gibi durur. Fotograftaki gibi onden-yukaridan isik (Lambert, sarmal) x ortam golgesi (AO);
 # yanagin (ten renginin alindigi yer) golgesine gore normalize: yanak = 1, kulak kivrimlari / cene alti koyulasir.
@@ -186,7 +199,7 @@ def inner_mouth_faces() -> np.ndarray:
 
 
 def mesh_fill(n_verts: int, faces: np.ndarray, tri: np.ndarray, b: np.ndarray, acc: np.ndarray,
-              wsum: np.ndarray, seen: np.ndarray, default: np.ndarray) -> np.ndarray:
+              wsum: np.ndarray, seen: np.ndarray, default: np.ndarray, known_min=1e-3) -> np.ndarray:
     """Her texel icin dolgu rengi (len(tri),3).
 
     1) Gorulen texel'lerin rengi barycentric agirlikla vertex'lere toplanir.
@@ -203,8 +216,9 @@ def mesh_fill(n_verts: int, faces: np.ndarray, tri: np.ndarray, b: np.ndarray, a
         wv += np.bincount(tri[seen, k], weights=wk, minlength=n_verts)
         for c in range(3):
             cv[:, c] += np.bincount(tri[seen, k], weights=b[seen, k] * acc[seen, c], minlength=n_verts)
-    known = wv > 1e-3
-    vcol = np.tile(np.asarray(default, np.float64), (n_verts, 1))
+    known = wv > known_min                                   # known_min: sayi ya da vertex basina dizi
+    default = np.asarray(default, np.float64)
+    vcol = np.tile(default, (n_verts, 1)) if default.ndim == 1 else default.copy()
     vcol[known] = cv[known] / wv[known, None]
     unk = np.nonzero(~known)[0]
     if len(unk):
@@ -215,7 +229,7 @@ def mesh_fill(n_verts: int, faces: np.ndarray, tri: np.ndarray, b: np.ndarray, a
         Auu = A[unk][:, unk]
         Auk = A[unk][:, np.nonzero(known)[0]]
         M = sp.diags(deg[unk] + FILL_SCREEN) - Auu
-        rhs = Auk @ vcol[known] + FILL_SCREEN * np.asarray(default, np.float64)[None]
+        rhs = Auk @ vcol[known] + FILL_SCREEN * (default[None] if default.ndim == 1 else default[unk])
         vcol[unk] = np.stack([spsolve(M.tocsc(), rhs[:, c]) for c in range(3)], 1)
     return (vcol[tri] * b[:, :, None]).sum(1)
 
@@ -259,6 +273,37 @@ def generic_shade(scene, verts: np.ndarray, vn: np.ndarray, tri: np.ndarray, b: 
     ref_v = float(np.median(base[ref])) if ref.any() else 1.0
     out = np.ones(len(N))
     out[sel] = np.clip(base[sel] * ao[sel] / max(ref_v, 1e-6), *GENERIC_SHADE_CLIP)
+    return out
+
+
+def hair_detail(tex: np.ndarray, rr: np.ndarray, cc: np.ndarray, tri: np.ndarray, b: np.ndarray,
+                conf: np.ndarray, keep: np.ndarray) -> np.ndarray:
+    """Dolguyla boyanan sac texel'lerine, iyi gorulen sactan alinan parlaklik detayi (UV'de dosenmis yama)."""
+    S = tex.shape[0]
+    sc = np.zeros(int(tri.max()) + 1)
+    sc[flame_mask("scalp")] = 1.0
+    scalp_t = (sc[tri] * b).sum(1) * keep                      # kulak / boyun dolgusu haric
+    good = np.zeros((S, S), np.float32)
+    good[rr, cc] = (scalp_t > 0.9) & (conf > 0.75)
+    h = None
+    for P in (HAIR_DETAIL_PATCH, HAIR_DETAIL_PATCH // 2, HAIR_DETAIL_PATCH // 4):   # tamamen sacla dolu yama
+        dens = cv2.boxFilter(good, -1, (P, P))
+        q = P // 2
+        dens[:q], dens[-q:], dens[:, :q], dens[:, -q:] = 0, 0, 0, 0
+        if dens.max() > 0.9:
+            h = q
+            cy, cx = np.unravel_index(int(np.argmax(dens)), dens.shape)
+            break
+    if h is None:
+        return tex
+    lum = tex.mean(2)
+    k = int(6 * HAIR_DETAIL_SIGMA) | 1
+    hp = lum - cv2.GaussianBlur(lum, (k, k), HAIR_DETAIL_SIGMA)
+    patch = hp[cy - h:cy + h, cx - h:cx + h] * good[cy - h:cy + h, cx - h:cx + h]
+    D = np.tile(patch, (S // patch.shape[0] + 1, S // patch.shape[1] + 1))[:S, :S]
+    a = np.clip(1.0 - conf, 0.0, 1.0) * scalp_t * HAIR_DETAIL_GAIN
+    out = tex.copy()
+    out[rr, cc] += (a * D[rr, cc])[:, None]
     return out
 
 
@@ -315,6 +360,7 @@ def bake_views(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict
         face_v = sm(1.0 - cKDTree(verts[face]).query(verts, k=1)[0] / GENERIC_FACE_RAMP)
         side_v = sm((GENERIC_SIDE[1] - d_ear) / (GENERIC_SIDE[1] - GENERIC_SIDE[0]))
         out_t = (((1.0 - face_v) * side_v)[tri] * b).sum(1)              # 0: yuz maskesi / alin / tepe, 1: kafanin yani
+        ring_t = sm((GENERIC_EAR_SKIN[1] - (d_ear[tri] * b).sum(1)) / (GENERIC_EAR_SKIN[1] - GENERIC_EAR_SKIN[0]))
         band_t = face_t & ((d_ear[tri] * b).sum(1) < GENERIC_TONE_BAND)
         tone_w = np.zeros(len(P))
     t1 = time.perf_counter()
@@ -346,15 +392,20 @@ def bake_views(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict
         m = render.sample_bilinear(soft_mask(v["mask"]), u, y)
         if v.get("person") is not None:                          # sac / kulak dusuk agirlikla (boyun haric)
             mp = render.sample_bilinear(soft_mask(v["person"]), u, y)
+            # sert kapi: bulanik kuyruk siluet kenarinda arka plan rengi tasimasin (sisirilen sac kabugu siluete degir)
+            mp *= render.sample_bilinear(cv2.erode((v["person"] > 127).astype(np.uint8),
+                                                   np.ones((9, 9), np.uint8)).astype(np.float32), u, y) > 0.99
             m = np.maximum(m, PERSON_W * mp * person_ok)
         ts = None
         if generic:                                              # yuz disi: ten -> ten rengi, sac -> kendi rengi
             kb = 2 * MASK_BLUR + 1
             skin_m = cv2.GaussianBlur(np.isin(v["seg"], (SEG_FACE, SEG_BODY)).astype(np.float32), (kb, kb),
                                       MASK_BLUR / 2.0)
-            skin_m = render.sample_bilinear(skin_m, u, y)
-            hair_m = PERSON_W * render.sample_bilinear(
-                soft_mask(np.where(v["seg"] == SEG_HAIR, 255, 0).astype(np.uint8)), u, y)
+            skin_m = render.sample_bilinear(skin_m, u, y) * ring_t        # kulak dibindeki bant disinda ten yok
+            # yalniz kesin sac pikselleri: maske 2 px asindirilir, sert esik. Bulanik kenar kulak / ten rengi tasirsa
+            # kayik fotograf kulagi kafanin yanina hayalet leke olarak duser.
+            hair_er = cv2.erode((v["seg"] == SEG_HAIR).astype(np.uint8), np.ones((5, 5), np.uint8)).astype(np.float32)
+            hair_m = PERSON_W * np.clip(2.0 * render.sample_bilinear(hair_er, u, y) - 1.0, 0.0, 1.0)
             m = (1.0 - out_t) * m + out_t * np.maximum(skin_m, hair_m)
             ts = np.clip(out_t * skin_m / np.maximum(m, 1e-6), 0.0, 1.0)  # agirligin ten rengine giden payi
         geo = np.where(vis & photo_ok, cos ** POW, 0.0)          # maskesiz agirlik (uyum olcumu icin)
@@ -417,13 +468,27 @@ def bake_views(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict
     # medyan: sakal / kas / goz gibi koyu bolgeler ten rengini koyulastirmasin
     mean = (np.median(acc[src] / wsum[src, None], axis=0)) if src.any() else np.array([200.0, 160.0, 140.0])
     # gorulmeyen -> komsu gorulen renklerin mesh uzerinde yayilimi (dudak arasi, burun deligi, kafa arkasi)
-    fill = mesh_fill(len(verts), faces, tri, b, acc, wsum, seen, mean)
-    col = (acc + PRIOR * fill) / (wsum + PRIOR)[:, None]      # yumusak gecis
+    prior_t, default, known_min = PRIOR, mean, 1e-3
+    if generic:                                                 # sac: zayif gozlem dolguya, dolgu sac renginde
+        sc_v = np.zeros(len(verts))
+        sc_v[flame_mask("scalp")] = 1.0
+        scalp_t = (sc_v[tri] * b).sum(1) * keep
+        good = seen & (scalp_t > 0.9) & (wsum > 3 * HAIR_PRIOR)
+        if good.sum() > 500:
+            hair = np.median(acc[good] / wsum[good, None], axis=0)
+            default = np.where(sc_v[:, None] > 0.5, hair[None], mean[None])
+            known_min = np.where(sc_v > 0.5, HAIR_KNOWN_MIN, 1e-3)
+            info["hair_color"] = hair
+        prior_t = PRIOR + (HAIR_PRIOR - PRIOR) * scalp_t
+    fill = mesh_fill(len(verts), faces, tri, b, acc, wsum, seen, default, known_min)
+    col = (acc + np.multiply(prior_t, 1.0)[..., None] * fill) / (wsum + prior_t)[:, None]      # yumusak gecis
     if generic:
         col = keep[:, None] * col + (1.0 - keep)[:, None] * (shade[:, None] * tone[None])
     tex = np.zeros((S, S, 3), np.float32)
     tex[rr, cc] = col
     tex = push_pull(tex, valid)
+    if generic:
+        tex = hair_detail(tex, rr, cc, tri, b, wsum / (wsum + prior_t), keep)
     t3 = time.perf_counter()
     info.update(seen=float(seen.mean()), time={"hazirlik": t1 - t0, "goruntuler": t2 - t1, "doldurma": t3 - t2})
     return tex.clip(0, 255).astype(np.uint8), info
