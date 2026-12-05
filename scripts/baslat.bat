@@ -17,11 +17,14 @@ if not exist backend\.venv\Scripts\python.exe (
 )
 
 echo [2/4] On yuz bagimliliklari kontrol ediliyor...
-if not exist frontend\node_modules\qrcode (
-  pushd frontend
+rem package.json'daki her paket kurulu mu? (npm ls eksik paket varsa hata kodu doner)
+pushd frontend
+call npm ls --depth=0 >nul 2>&1
+if errorlevel 1 (
+  echo        Eksik paket var, npm install calistiriliyor...
   call npm install
-  popd
 )
+popd
 
 echo [3/4] On yuz derleniyor...
 pushd frontend
