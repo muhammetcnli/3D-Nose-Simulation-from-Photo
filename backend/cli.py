@@ -1,11 +1,12 @@
 """Komut satırı.
 
     python -m backend.cli mock                      # out/mock/fit.npz (ortalama baş + sahte kameralar)
-    python -m backend.cli data/test-biz/<kisi>      # uçtan uca (pipeline hazır olunca)
+    python -m backend.cli data/test-biz/<kisi>      # uçtan uca → out/<kisi>/model.glb, tools.json, report.json
 """
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -106,7 +107,27 @@ def main(argv=None) -> int:
     if not person.is_dir():
         print(f"klasör yok: {person}", file=sys.stderr)
         return 2
-    raise SystemExit("Uçtan uca çalıştırma pipeline.py hazır olunca eklenecek (M2).")
+    from backend import pipeline
+    from backend.preprocess import find_views
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    out_dir = Path(a.out) if a.out else REPO_ROOT / "out" / person.name
+
+    def cb(step, progress, warning=None):
+        print(f"[{progress * 100:3.0f}%] {step}" + (f"  uyarı: {warning}" if warning else ""), flush=True)
+
+    try:
+        res = pipeline.run(str(out_dir), {k: str(v) for k, v in find_views(person).items()}, cb)
+    except pipeline.PipelineError as e:
+        print("durdu:", e.user_message, file=sys.stderr)
+        return 1
+    rep = json.loads((out_dir / "report.json").read_text(encoding="utf-8"))
+    print("süreler:", ", ".join(f"{k} {v:.2f}" for k, v in res["timings"].items()), "sn")
+    print("hata (px):", rep["reproj_px"], f"| iç göz köşeleri {rep['intercanthal_mm']} mm")
+    for f in rep["fallbacks"]:
+        print("yedek:", f["step"], "→", f["used"], "|", f["error"])
+    print("yazıldı:", out_dir / "model.glb", out_dir / "tools.json", out_dir / "report.json")
+    return 0
 
 
 if __name__ == "__main__":

@@ -1,0 +1,248 @@
+"""Uçtan uca boru hattı: fotoğraflar → model.glb + tools.json + report.json (docs/ARCHITECTURE.md 5, 6).
+
+    run(job_dir: str, images: dict[str, str], progress_cb) -> dict
+    progress_cb(step: str, progress: float, warning: str | dict | None = None)
+
+Sunucu (server.py) bu modülü bulursa sahte pipeline yerine bunu kullanır; bu yüzden her adım
+"Kişi 1 asla çökmez" kuralıyla yedeğe düşer (bölüm 6), yalnız ön fotoğraf kullanılamazsa iş durur.
+
+job_dir'e yazılanlar:
+    views/<ad>.png, <ad>_mask.png, <ad>_person.png   preprocess çıktısı (fit.npz'deki yollar, repo köküne göreli)
+    views/<ad>.jpg                                    ön yüzün bindirmesi için (report.json → views ile aynı boyut)
+    fit.npz                                           docs 3.3
+    model.glb, tools.json, report.json
+
+Doku: Eren'in `backend.texture.bake(fit_npz_path) -> (S, S, 3) uint8 RGB` fonksiyonu varsa o kullanılır;
+yoksa ya da hata verirse buradaki basit projeksiyon (ön + 45° görüşler, görünürlük testi yok), o da olmazsa
+düz ten rengi.
+"""
+from __future__ import annotations
+
+import importlib
+import json
+import time
+import traceback
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+STEPS = ("preprocess", "fit", "nose", "texture", "tools", "export")
+
+
+class PipelineError(RuntimeError):
+    """Kullanıcıya gösterilecek kısa mesajla durma (server.py `user_message`'ı okur)."""
+
+    def __init__(self, message: str):
+        super().__init__(message)
+        self.user_message = message
+
+
+_pre = None
+
+
+def _preprocessor():
+    global _pre                      # MediaPipe modelleri bir kez yüklensin (sunucu işleri sırayla çalıştırır)
+    if _pre is None:
+        from backend.preprocess import get_preprocessor
+        _pre = get_preprocessor()
+    return _pre
+
+
+def run(job_dir: str, images: dict[str, str], progress_cb) -> dict:
+    from backend import export, tools
+    from backend.fit import fit, save_fit
+    from backend.flame import get_flame
+    from backend.imio import imwrite
+    from backend.preprocess import save_views
+
+    t_start = time.perf_counter()
+    job_dir = Path(job_dir)
+    job_dir.mkdir(parents=True, exist_ok=True)
+    timings: dict[str, float] = {}
+    warnings: list = []
+    fallbacks: list[dict] = []
+    step_t = {"name": None, "t": t_start}
+
+    def step(name: str):
+        now = time.perf_counter()
+        if step_t["name"]:
+            timings[step_t["name"]] = round(now - step_t["t"], 3)
+        step_t.update(name=name, t=now)
+        progress_cb(name, STEPS.index(name) / len(STEPS))
+
+    def warn(msg):
+        warnings.append(msg)
+        progress_cb(step_t["name"], STEPS.index(step_t["name"]) / len(STEPS), msg)
+
+    def fallback(name: str, err: Exception, used: str, msg: str | None = None):
+        fallbacks.append({"step": name, "error": f"{type(err).__name__}: {err}", "used": used})
+        detail = "" if isinstance(err, ModuleNotFoundError) else "\n" + traceback.format_exc()
+        print(f"[pipeline] {name} yedeğe düştü ({used}): {err}{detail}")
+        if msg:
+            warn(msg)
+
+    fl = get_flame()
+
+    # ---- 1) preprocess
+    step("preprocess")
+    photos = {k: v for k, v in images.items() if k != "video"}
+    pr = _preprocessor().run(photos)
+    if pr.fatal:
+        raise PipelineError(pr.fatal)
+    for w in pr.warnings:
+        warn(w)
+    paths = save_views(pr, job_dir)
+    for n, v in pr.views.items():
+        imwrite(job_dir / "views" / f"{n}.jpg", cv2.cvtColor(v.image, cv2.COLOR_RGB2BGR))
+
+    # ---- 2) fit
+    step("fit")
+    res = None
+    try:
+        res = fit(pr.views)
+    except Exception as e:
+        try:
+            res = fit(pr.views, steps_shape=0)
+            fallback("fit", e, "rijit fit, β = 0", "Yüz şekli oturtulamadı; ortalama baş şekli kullanıldı.")
+        except Exception as e2:
+            raise PipelineError("Fotoğraflardan baş pozu bulunamadı. Yüzün net göründüğü fotoğraflarla "
+                                "tekrar deneyin.") from e2
+    for w in res.warnings:
+        warn(w)
+    vertices_flame = res.vertices.copy()
+
+    # ---- 3) nose (nose.py hazır olunca)
+    step("nose")
+    try:
+        from backend import nose
+    except ImportError:
+        nose = None
+    if nose is not None:
+        try:
+            res.vertices = nose.refine(pr.views, res)
+        except Exception as e:
+            res.vertices = vertices_flame
+            fallback("nose", e, "vertices_flame", "Burun ince ayarı yapılamadı; FLAME burnu kullanıldı.")
+    fit_path = save_fit(job_dir / "fit.npz", res, paths, vertices_flame=vertices_flame)
+    verts = res.vertices.astype(np.float32)
+
+    # ---- 4) texture
+    step("texture")
+    uvd = export.load_uv()
+    tex = None
+    try:
+        texture = importlib.import_module("backend.texture")
+        tex = texture.bake(fit_path)
+    except Exception as e:
+        try:
+            tex = simple_texture(verts, fl.faces, uvd, pr.views, res)
+            fallback("texture", e, "basit projeksiyon")
+        except Exception as e2:
+            tex = flat_texture(uvd, pr.views["front"])
+            fallback("texture", e2, "düz ten rengi", "Doku üretilemedi; düz ten rengi kullanıldı.")
+
+    # ---- 5) tools
+    step("tools")
+    refs = tools.load_refs()
+    try:
+        tj = export.tools_json(verts.astype(np.float64), fl.faces, fl.masks, refs, uvd)
+    except Exception as e:
+        tj = export.tools_json(fl.v_template.astype(np.float64), fl.faces, fl.masks, refs, uvd)
+        fallback("tools", e, "şablon baş üzerinde araçlar")
+
+    # ---- 6) export
+    step("export")
+    export.write_glb(job_dir / "model.glb", verts, uvd, tex)
+    (job_dir / "tools.json").write_text(json.dumps(tj, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    timings["export"] = round(time.perf_counter() - step_t["t"], 3)
+    timings["total"] = round(time.perf_counter() - t_start, 3)
+
+    report = {
+        "version": 1,
+        "timings": timings,
+        "fit_timings": {k: round(v, 3) for k, v in res.timings.items()},
+        "warnings": warnings,
+        "fallbacks": fallbacks,
+        "reproj_px": {n: round(float(e), 2) for n, e in zip(res.view_names, res.reproj_px)},
+        "intercanthal_mm": round(res.intercanthal_mm, 1),
+        "views": [{"name": n, "width": int(pr.views[n].image.shape[1]), "height": int(pr.views[n].image.shape[0]),
+                   "K": res.K[k].round(3).tolist(), "R": res.R[k].round(6).tolist(), "t": res.t[k].round(6).tolist(),
+                   "reproj_px": round(float(res.reproj_px[k]), 2)} for k, n in enumerate(res.view_names)],
+        "accuracy": {"reproj_px_mean": round(float(np.mean(res.reproj_px)), 2),
+                     "silhouette_err_mm": None,          # nose.py profil kaybı gelince
+                     "intercanthal_mm": round(res.intercanthal_mm, 1)},
+    }
+    (job_dir / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    progress_cb("export", 1.0)
+    return {"warnings": warnings, "timings": timings}
+
+
+# ------------------------------------------------------------------ doku yedekleri
+def _skin_color(view) -> np.ndarray:
+    m = view.face_mask > 127
+    px = view.image[m] if m.any() else view.image.reshape(-1, 3)
+    return np.median(px, axis=0).astype(np.float32)
+
+
+def flat_texture(uvd: dict, front_view) -> np.ndarray:
+    S = int(uvd["tex_size"])
+    return np.broadcast_to(_skin_color(front_view).astype(np.uint8), (S, S, 3)).copy()
+
+
+def _sample(img: np.ndarray, uv: np.ndarray, border: int) -> np.ndarray:
+    """cv2.remap ile (N, 2) noktada bilinear örnekleme; remap 32767'den uzun haritayı kabul etmez, ızgaraya katla."""
+    n, cols = len(uv), 4096
+    rows = -(-n // cols)
+    m = np.zeros((rows * cols, 2), np.float32)
+    m[:n] = uv
+    out = cv2.remap(img, m[:, 0].reshape(rows, cols), m[:, 1].reshape(rows, cols), cv2.INTER_LINEAR,
+                    borderMode=border, borderValue=0)
+    return out.reshape(rows * cols, -1)[:n]
+
+
+def simple_texture(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: dict, res) -> np.ndarray:
+    """Texel'leri landmark'lı görüşlere projekte et, cos^3 ağırlıkla ortala; görünmeyen yerler ten rengi.
+    Görünürlük testi yok (burnun arkasındaki yanak 45°'de buruna boyanabilir): yalnız yedek."""
+    S = int(uvd["tex_size"])
+    fid = uvd["face_id"]
+    ok = fid >= 0
+    tri = faces[fid[ok]]
+    b = uvd["bary"][ok].astype(np.float32)
+    v = verts.astype(np.float32)
+    P = (v[tri] * b[..., None]).sum(1)
+    from backend.fit import _vertex_normals
+    N = (_vertex_normals(v, faces)[tri] * b[..., None]).sum(1)     # yumuşak normal: üçgen lekesi olmasın
+    N /= np.linalg.norm(N, axis=1, keepdims=True) + 1e-12
+    skin = _skin_color(views["front"])
+    acc = np.zeros((len(P), 3), np.float32)
+    wsum = np.zeros(len(P), np.float32)
+    for k, n in enumerate(res.view_names):
+        vw = views[n]
+        if not vw.lmk_ok:
+            continue
+        K, R, t = res.K[k].astype(np.float32), res.R[k].astype(np.float32), res.t[k].astype(np.float32)
+        pc = P @ R.T + t
+        uv = (pc @ K.T)[:, :2] / pc[:, 2:3]
+        cos = ((N @ R.T) * (-pc / np.linalg.norm(pc, axis=1, keepdims=True))).sum(1)
+        w = np.clip(cos, 0, 1) ** 3 * (3.0 if n == "front" else 1.0)
+        H, W = vw.image.shape[:2]
+        col = _sample(vw.image, uv, cv2.BORDER_REPLICATE).reshape(-1, 3)
+        pm = _sample(vw.person_mask, uv, cv2.BORDER_CONSTANT).reshape(-1).astype(np.float32) / 255
+        w = w * pm * ((uv[:, 0] >= 0) & (uv[:, 0] < W) & (uv[:, 1] >= 0) & (uv[:, 1] < H))
+        acc += w[:, None] * col.astype(np.float32)
+        wsum += w
+    a = np.clip(wsum / 0.3, 0, 1)[:, None]                  # az görülen texel'ler ten rengine geçsin
+    col = acc / np.maximum(wsum, 1e-6)[:, None] * a + skin * (1 - a)
+    img = np.empty((S, S, 3), np.float32)
+    img[:] = skin
+    img[ok] = col
+    # UV adası kenarlarından dışarı taşır (bilinear örneklemede dikiş görünmesin)
+    m = ok.astype(np.float32)
+    for _ in range(3):
+        num = cv2.GaussianBlur(img * m[..., None], (0, 0), 3)
+        den = cv2.GaussianBlur(m, (0, 0), 3)[..., None]
+        fill = (den[..., 0] > 1e-3) & (m == 0)
+        img[fill] = (num / np.maximum(den, 1e-6))[fill]
+        m = np.maximum(m, fill.astype(np.float32))
+    return img.clip(0, 255).astype(np.uint8)
