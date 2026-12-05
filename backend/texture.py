@@ -15,6 +15,7 @@ Kullanim:
 from __future__ import annotations
 
 import argparse
+import functools
 import time
 from pathlib import Path
 
@@ -118,6 +119,66 @@ def bake(fit_npz_path: str | Path, debug: bool = False) -> np.ndarray:
     return tex
 
 
+FILL_SCREEN = 1e-4    # harmonik dolguda ortalama rengine cekme (gorulen vertex'i olmayan bilesenler icin)
+
+
+@functools.lru_cache(maxsize=1)
+def inner_mouth_faces() -> np.ndarray:
+    """(F,) bool: agiz ici ve dudak temas yuzeyi ucgenleri. Fotograftan renk almazlar, dudak renginden
+    mesh dolgusuyla boyanirlar.
+
+    - agiz ici: sablonda (dudaklar kapali) dudak maskesinde olup 6 standart gorunumun hicbirinden gorunmeyenler
+    - temas yuzeyi: ust dudagin alti / alt dudagin ustu (normal asagi ya da yukari). Fotograflarda hep yatik
+      gorulur; fit'teki 1-2 mm kayma ile yanak ya da dis rengi alip agiz koselerinde acik leke yapiyordu.
+    """
+    from backend.uv import load_template
+    v, f, masks = load_template()
+    lips = np.isin(f, masks["lips"]).all(1)
+    vis = np.zeros(len(f), bool)
+    for vw in render.VIEW_DIRS:
+        fid = render.raycast(v, f, render.camera(vw, 768))["face_id"]
+        vis[np.unique(fid[fid >= 0])] = True
+    fn = np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]])
+    fn /= np.maximum(np.linalg.norm(fn, axis=1, keepdims=True), 1e-12)
+    contact = (np.abs(fn[:, 1]) > 0.6) & (fn[:, 2] < 0.75)
+    return lips & (~vis | contact)
+
+
+def mesh_fill(n_verts: int, faces: np.ndarray, tri: np.ndarray, b: np.ndarray, acc: np.ndarray,
+              wsum: np.ndarray, seen: np.ndarray, default: np.ndarray) -> np.ndarray:
+    """Her texel icin dolgu rengi (len(tri),3).
+
+    1) Gorulen texel'lerin rengi barycentric agirlikla vertex'lere toplanir.
+    2) Rengi olmayan vertex'ler komsularinin ortalamasi olur (mesh Laplace, bilinenler sabit). Hic gorulen
+       vertex'i olmayan bilesenler (FILL_SCREEN ile) 'default' renge gider.
+    3) Texel'e barycentric ile geri.
+    """
+    import scipy.sparse as sp
+    from scipy.sparse.linalg import spsolve
+    wv = np.zeros(n_verts)
+    cv = np.zeros((n_verts, 3))
+    for k in range(3):
+        wk = b[seen, k] * wsum[seen]
+        wv += np.bincount(tri[seen, k], weights=wk, minlength=n_verts)
+        for c in range(3):
+            cv[:, c] += np.bincount(tri[seen, k], weights=b[seen, k] * acc[seen, c], minlength=n_verts)
+    known = wv > 1e-3
+    vcol = np.tile(np.asarray(default, np.float64), (n_verts, 1))
+    vcol[known] = cv[known] / wv[known, None]
+    unk = np.nonzero(~known)[0]
+    if len(unk):
+        e = np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]])
+        A = sp.coo_matrix((np.ones(len(e)), (e[:, 0], e[:, 1])), shape=(n_verts, n_verts)).tocsr()
+        A = ((A + A.T) > 0).astype(np.float64)
+        deg = np.asarray(A.sum(1)).ravel()
+        Auu = A[unk][:, unk]
+        Auk = A[unk][:, np.nonzero(known)[0]]
+        M = sp.diags(deg[unk] + FILL_SCREEN) - Auu
+        rhs = Auk @ vcol[known] + FILL_SCREEN * np.asarray(default, np.float64)[None]
+        vcol[unk] = np.stack([spsolve(M.tocsc(), rhs[:, c]) for c in range(3)], 1)
+    return (vcol[tri] * b[:, :, None]).sum(1)
+
+
 def bake_views(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict], debug: bool = True,
                nose_idx: np.ndarray | None = None) -> tuple[np.ndarray, dict]:
     """Doku uret. verts (5023,3) kisinin mesh'i, faces FLAME ucgenleri (UV ucgen sirasi ile ayni).
@@ -153,6 +214,7 @@ def bake_views(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict
         neck = np.zeros(len(verts), bool)
         neck[flame_mask("neck")] = True
         person_ok = ~neck[tri].any(1)
+    photo_ok = ~inner_mouth_faces()[tf] if len(faces) == len(inner_mouth_faces()) else np.ones(len(P), bool)
     t1 = time.perf_counter()
 
     acc = np.zeros((len(P), 3))
@@ -182,7 +244,7 @@ def bake_views(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict
         if v.get("person") is not None:                          # sac / kulak dusuk agirlikla (boyun haric)
             mp = render.sample_bilinear(soft_mask(v["person"]), u, y)
             m = np.maximum(m, PERSON_W * mp * person_ok)
-        w = np.where(vis, cos ** POW * m, 0.0)
+        w = np.where(vis & photo_ok, cos ** POW * m, 0.0)
         if "90" in str(v["name"]):
             w *= profile_w
         sel = w > 1e-4
@@ -204,7 +266,9 @@ def bake_views(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict
     src = skin if skin.sum() > 1000 else seen
     # medyan: sakal / kas / goz gibi koyu bolgeler ten rengini koyulastirmasin
     mean = (np.median(acc[src] / wsum[src, None], axis=0)) if src.any() else np.array([200.0, 160.0, 140.0])
-    col = (acc + PRIOR * mean) / (wsum + PRIOR)[:, None]      # gorulmeyen -> ortalama ten, yumusak gecis
+    # gorulmeyen -> komsu gorulen renklerin mesh uzerinde yayilimi (dudak arasi, burun deligi, kafa arkasi)
+    fill = mesh_fill(len(verts), faces, tri, b, acc, wsum, seen, mean)
+    col = (acc + PRIOR * fill) / (wsum + PRIOR)[:, None]      # yumusak gecis
     tex = np.zeros((S, S, 3), np.float32)
     tex[rr, cc] = col
     tex = push_pull(tex, valid)

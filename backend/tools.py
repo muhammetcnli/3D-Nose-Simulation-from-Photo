@@ -6,7 +6,8 @@ Agirliklar ve referanslar FLAME indeksinde hesaplanir, sonra flame_index ile bol
 Kullanim:
   python -m backend.tools --refs      sablonda referanslari bulur -> assets/flame/nose_refs.json + debug gorselleri
   python -m backend.tools --test      sablon bas uzerinde 6 aracin testleri -> out/debug/tool_<id>.png
-  python -m backend.tools --metrics out/<kisi>   olcu tablosu + sablon kontrolu -> out/debug/presets.png
+  python -m backend.tools --metrics out/<kisi>   olcu tablosu + sablon kontrolu -> out/debug/presets.png,
+                                                 refs_profile.png (referanslar 90 derece fotograf ustunde)
 """
 from __future__ import annotations
 
@@ -360,6 +361,62 @@ def metrics_report(verts: np.ndarray, tj: dict) -> bool:
     return ok
 
 
+def draw_refs_profile(out_dir: str, verts: np.ndarray, tj: dict) -> None:
+    """out/debug/refs_profile.png: +-90 derece fotograflarin ustunde mesh'in orta hat profili (sari), referans
+    noktalari (mor) ve aci cizgileri (alin-burun yesil, burun-dudak kirmizi). Olcum dogrulamasi icin:
+    noktalar fotograftaki gercek profile oturuyor mu? fit.npz yoksa (mock) render ustune cizer."""
+    import cv2
+    from pathlib import Path
+
+    from backend import texture
+    from backend.imio import imwrite
+    d = Path(out_dir)
+    d = d if d.is_absolute() else config.ROOT / d
+    rv = tj["ref_vertex"]
+    names = ("glabella", "nasion", "pronasale", "columella", "subnasale", "labrale_sup")
+    panels = []                                            # (BGR goruntu, (N,2) piksel, etiket)
+    if (d / "fit.npz").exists():
+        fit = texture.load_fit(d)
+        for i, n in enumerate(fit["view_names"]):
+            if "90" not in str(n):
+                continue
+            K, R, t = fit["K"][i], fit["R"][i], fit["t"][i]
+            xc = verts @ R.T + t
+            px = (xc @ K.T)[:, :2] / xc[:, 2:3]
+            panels.append((cv2.cvtColor(fit["images"][i], cv2.COLOR_RGB2BGR), px, f"foto {n}"))
+    if not panels:
+        print("  refs_profile: fit.npz ya da 90 derece fotograf yok (mock), atlandi")
+        return
+    m = compute_metrics(verts, rv)
+    tiles = []
+    mid = np.abs(verts[:, 0]) < 0.0012
+    for img, px, label in panels:
+        img = img.copy()
+        P = {k: px[rv[k]] for k in names}
+        s = max(1, int(round(img.shape[0] / 800)))         # cizgi kalinligi fotograf boyutuna gore
+        for p in px[mid]:
+            cv2.circle(img, (int(p[0]), int(p[1])), s, (0, 230, 255), -1)
+        for a, b, col in (("nasion", "glabella", (0, 200, 0)), ("nasion", "pronasale", (0, 200, 0)),
+                          ("subnasale", "columella", (0, 0, 255)), ("subnasale", "labrale_sup", (0, 0, 255))):
+            cv2.line(img, tuple(P[a].astype(int)), tuple(P[b].astype(int)), col, 2 * s)
+        for k in names:
+            cv2.circle(img, tuple(P[k].astype(int)), 4 * s, (255, 0, 255), -1)
+        pts = np.stack(list(P.values()))
+        lo, hi = pts.min(0), pts.max(0)
+        pad = 0.35 * (hi - lo).max()
+        x0, y0 = (lo - pad).astype(int).clip(0)
+        x1, y1 = (hi + pad).astype(int)
+        tile = cv2.resize(img[y0:y1, x0:x1], (520, int(520 * (y1 - y0) / max(1, x1 - x0))))
+        cv2.rectangle(tile, (0, 0), (260, 80), (255, 255, 255), -1)
+        for j, (txt, col) in enumerate(((label, (0, 0, 0)), (f"alin-burun {m.get('nasofrontal_deg', 0):.1f} der", (0, 140, 0)),
+                                        (f"burun-dudak {m.get('nasolabial_deg', 0):.1f} der", (0, 0, 220)))):
+            cv2.putText(tile, txt, (8, 22 + 24 * j), cv2.FONT_HERSHEY_SIMPLEX, 0.6, col, 1, cv2.LINE_AA)
+        tiles.append(tile)
+    h = max(t.shape[0] for t in tiles)
+    tiles = [np.pad(t, ((0, h - t.shape[0]), (0, 0), (0, 0)), constant_values=255) for t in tiles]
+    imwrite(config.DEBUG / "refs_profile.png", np.concatenate(tiles, 1))
+
+
 def draw_presets(verts: np.ndarray, faces: np.ndarray, uv: np.ndarray, tex: np.ndarray, tj: dict) -> None:
     """out/debug/presets.png: satirlar orijinal + her sablon, sutunlar right90 / front / bottom (burun yakin plan)."""
     import cv2
@@ -544,7 +601,8 @@ def main() -> None:
         verts, faces, uv, tex, tj = load_output(args.metrics)
         ok = metrics_report(verts, tj)
         draw_presets(verts, faces, uv, tex, tj)
-        print(f"debug: {config.DEBUG / 'presets.png'}")
+        draw_refs_profile(args.metrics, verts, tj)
+        print(f"debug: {config.DEBUG / 'presets.png'}, {config.DEBUG / 'refs_profile.png'}")
         print("SONUC:", "olculer ve sablonlar tamam" if ok else "HATALI kontrol var")
         raise SystemExit(0 if ok else 1)
     v, f, masks = load_template()
