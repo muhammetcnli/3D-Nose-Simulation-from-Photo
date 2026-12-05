@@ -1,5 +1,6 @@
 # Python
 .venv/
+venv/
 __pycache__/
 *.pyc
 
@@ -11,8 +12,13 @@ dist/
 assets/
 out/
 
+# Yüz fotoğrafları kişisel veri (CLAUDE.md). Daha önce eklenmiş data/test-biz dosyaları
+# git'te izlenmeye devam eder; bu satır sadece YENİ dosyaların eklenmesini engeller.
+data/
+
 # Diğer
 .vscode/
 .env
+__MACOSX/
 .DS_Store
 Thumbs.db
