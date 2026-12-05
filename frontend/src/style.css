@@ -80,6 +80,12 @@ h1 { font-size: 26px; margin: 0 0 6px; }
 .msg-box { border-radius: 8px; padding: 10px 14px; margin-top: 14px; font-size: 15px; line-height: 1.5; }
 .msg-box.error { background: var(--err-bg); color: var(--err-ink); }
 .msg-box.warn { background: var(--warn-bg); color: var(--warn-ink); }
+.msg-box.ok { background: #e6f5ec; color: #17633a; }
+.msg-box.info { background: var(--accent-soft); color: var(--accent); }
+.prefix-row { display: flex; align-items: center; gap: 8px; font-size: 14px; margin-bottom: 8px; }
+.prefix-row input { flex: 1; font: inherit; padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; min-width: 0; }
+#sys-status { margin: 0 0 14px; font-weight: 600; }
+#screen-upload.drag-over .upload-wrap { outline: 3px dashed var(--accent); outline-offset: 6px; border-radius: 12px; }
 
 /* ---------- ilerleme ---------- */
 .progress-wrap { max-width: 560px; text-align: center; padding-top: 60px; }
@@ -174,6 +180,12 @@ button[aria-pressed="true"] { background: var(--accent-soft); border-color: var(
 .phone-dialog h2 { margin: 0 0 8px; }
 .phone-dialog canvas { margin: 10px auto; display: block; }
 .qr-url { font-family: ui-monospace, Consolas, monospace; font-size: 15px; margin-bottom: 8px; word-break: break-all; }
+
+/* ---------- kanıt modu ---------- */
+.proof-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 8px 12px; background: var(--accent-soft); border-bottom: 1px solid var(--line); }
+.proof-op { display: flex; align-items: center; gap: 8px; font-size: 14px; font-weight: 600; }
+.proof-op input { width: 150px; accent-color: var(--accent); }
+.proof-acc { font-size: 13px; color: var(--accent); font-weight: 600; }
 
 /* ---------- dar ekran (F19) ---------- */
 @media (max-width: 900px) {

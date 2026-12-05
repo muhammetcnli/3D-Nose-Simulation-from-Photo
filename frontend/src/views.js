@@ -30,7 +30,7 @@ export class ViewAnimator {
     // Görünüme göre bakış hedefi ve uzaklık. Alt görünüm (bazal) burun ucuna odaklanır:
     // baş merkezine bakarsa burun kadrajın üstüne kayar, çene burun tabanını kapatabilir.
     this.targets = { default: controls.target.clone() };
-    this.distances = { bottom: 0.32 };
+    this.distances = { bottom: 0.24 };
   }
 
   setTargets(headCenter, noseTip) {

@@ -18,10 +18,16 @@
       <!-- 1. Yükleme -->
       <section id="screen-upload" class="screen">
         <div class="upload-wrap">
+          <div id="sys-status" class="msg-box hidden"></div>
           <div class="upload-head">
             <h1>Fotoğraflarınızı yükleyin</h1>
-            <button id="btn-phone" class="ghost phone-btn" type="button">📱 Telefondan yükle</button>
+            <div class="btn-row">
+              <button id="btn-bulk" class="ghost" type="button" title="Birden çok dosyayı seçin; adlarına göre alanlara yerleşir">📂 Toplu seç</button>
+              <button id="btn-phone" class="ghost phone-btn" type="button">📱 Telefondan yükle</button>
+            </div>
+            <input id="bulk-input" type="file" multiple hidden accept="image/*,.heic,.heif,video/*,.mov,.mp4" />
           </div>
+          <div id="bulk-report" class="msg-box warn hidden"></div>
           <p class="lead">
             Telefonla çekilmiş üç fotoğraf yeterli. İyi ve eşit ışık, nötr ifade, alın açık, gözlüksüz;
             yüz kadrajın büyük bölümünü kaplasın.
@@ -72,7 +78,15 @@
                 <button type="button" data-mode="single" class="active">Tek görünüm</button>
                 <button type="button" data-mode="side">Yan yana</button>
                 <button type="button" data-mode="curtain">Perde</button>
+                <button type="button" data-mode="proof" id="btn-proof-mode" title="Modeli fotoğrafın üstünde gör">Fotoğrafla</button>
               </div>
+            </div>
+            <div id="proof-bar" class="proof-bar hidden">
+              <div class="btn-group" id="proof-views"></div>
+              <label class="proof-op">Model <input id="proof-opacity" type="range" min="0" max="100" value="55" /></label>
+              <button id="btn-proof-after" type="button" aria-pressed="false" class="hidden">Sonrası fotoğrafta</button>
+              <span id="proof-acc" class="proof-acc"></span>
+              <span id="proof-status" class="hint"></span>
             </div>
             <div id="viewport">
               <div class="vp-label left hidden" id="label-left">ÖNCESİ</div>
@@ -110,6 +124,9 @@
 
             <div class="panel-section">
               <h3>Dışa aktar</h3>
+              <label class="prefix-row">Dosya adı öneki
+                <input id="export-prefix" type="text" placeholder="ör. kisi1" maxlength="40" autocomplete="off" />
+              </label>
               <div class="btn-col">
                 <button id="btn-export-glb" type="button">Modeli indir (GLB, dokulu, düzenlenmemiş)</button>
                 <button id="btn-export-json" type="button">Değişiklikleri indir (JSON)</button>

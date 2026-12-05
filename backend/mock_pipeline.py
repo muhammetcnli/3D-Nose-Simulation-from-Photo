@@ -71,7 +71,13 @@ def run(job_dir: str, images: dict[str, str], progress_cb) -> dict:
     report = {}
     if (src / "report.json").exists():
         report = json.loads((src / "report.json").read_text(encoding="utf-8"))
-    report.setdefault("views", views)
+    if (src / "views").is_dir() and report.get("views"):
+        # sentetik görüşler bilinen kameralarla çizildi: kanıt modu bunlarla test edilir
+        (job_dir / "views").mkdir(exist_ok=True)
+        for v in report["views"]:
+            shutil.copy(src / "views" / f"{v['name']}.jpg", job_dir / "views" / f"{v['name']}.jpg")
+    else:
+        report.setdefault("views", views)
     report["mock"] = True
     report["source"] = src.name
     (job_dir / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")

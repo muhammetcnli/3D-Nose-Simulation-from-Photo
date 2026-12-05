@@ -9,6 +9,26 @@ export const SLOTS = [
 ];
 export const SLOT_TITLE = Object.fromEntries(SLOTS.map((s) => [s.id, s.title]));
 
+// "Kisi1_Sag_45.JPG", "right90.jpg", "ön.heic", "IMG_1234.MOV" → alan kimliği ya da null
+export function guessSlot(name) {
+  const n = name.toLocaleLowerCase("tr-TR")
+    .replace(/ğ/g, "g").replace(/ü/g, "u").replace(/ş/g, "s").replace(/ı/g, "i").replace(/ö/g, "o").replace(/ç/g, "c");
+  if (VIDEO_RE.test(n)) return "video";
+  if (!PHOTO_RE.test(n)) return null;
+  const base = n.replace(/\.[a-z0-9]+$/, "");
+  const t = base.split(/[^a-z0-9]+/).filter(Boolean);
+  const has = (...w) => t.some((x) => w.includes(x));
+  const joined = t.join("");
+  const starts = (...w) => t.some((x) => w.some((p) => x.startsWith(p)));   // "sagcapraz", "solprofil"
+  const right = has("sag", "right", "r") || starts("sag", "right") || /(sag|right)(45|90|profil)/.test(joined) || /^r(45|90)$/.test(t.at(-1) || "");
+  const left = has("sol", "left", "l") || starts("sol", "left") || /(sol|left)(45|90|profil)/.test(joined) || /^l(45|90)$/.test(t.at(-1) || "");
+  const ninety = has("90", "profil", "profile", "yan", "side") || /(90|profil)/.test(joined);
+  if (right && !left) return ninety ? "right90" : "right45";
+  if (left && !right) return ninety ? "left90" : "left45";
+  if (has("on", "onden", "front", "frontal", "0") || /(front|onden)/.test(joined)) return "front";
+  return null;
+}
+
 const MAX_PHOTO_MB = 25, MAX_VIDEO_MB = 200;
 const PHOTO_RE = /\.(jpe?g|png|heic|heif|webp)$/i, VIDEO_RE = /\.(mp4|mov|m4v|webm)$/i;
 
@@ -71,12 +91,25 @@ export class Uploader {
     drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("over"); });
     drop.addEventListener("dragleave", () => drop.classList.remove("over"));
     drop.addEventListener("drop", (e) => {
-      e.preventDefault(); drop.classList.remove("over");
+      e.preventDefault(); e.stopPropagation(); drop.classList.remove("over");
       if (e.dataTransfer.files[0]) this.setFile(s, e.dataTransfer.files[0]);
     });
     el.querySelector(".remove").addEventListener("click", () => this.clearFile(s.id));
     this.els[s.id] = el;
     return el;
+  }
+
+  // Toplu seçim: dosya adından alan tahmini. Eşleşmeyenler elle bırakılır (yanlış alana koymaktansa).
+  assignMany(files) {
+    const assigned = [], unmatched = [], used = new Set();
+    for (const f of files) {
+      const id = guessSlot(f.name);
+      if (!id || used.has(id)) { unmatched.push(f.name); continue; }
+      used.add(id);
+      this.setFile(SLOTS.find((s) => s.id === id), f);
+      assigned.push(`${SLOT_TITLE[id]} ← ${f.name}`);
+    }
+    return { assigned, unmatched };
   }
 
   setFile(s, file) {

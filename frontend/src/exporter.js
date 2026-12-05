@@ -10,8 +10,16 @@ export function download(name, blob) {
   setTimeout(() => URL.revokeObjectURL(url), 2000);
 }
 
-export function exportGlb(glbBuffer, jobId) {
-  download(`model_${jobId}.glb`, new Blob([glbBuffer], { type: "model/gltf-binary" }));
+// Dosya adı: önek verildiyse "kisi1_model.glb", yoksa "model_<iş>.glb". Yalnız harf, rakam, - ve _.
+export function fileName(prefix, base, jobId, ext) {
+  const p = (prefix || "").trim().toLocaleLowerCase("tr-TR")
+    .replace(/ğ/g, "g").replace(/ü/g, "u").replace(/ş/g, "s").replace(/ı/g, "i").replace(/ö/g, "o").replace(/ç/g, "c")
+    .replace(/[^a-z0-9_-]+/g, "_").replace(/^_+|_+$/g, "");
+  return p ? `${p}_${base}.${ext}` : `${base}_${jobId}.${ext}`;
+}
+
+export function exportGlb(glbBuffer, jobId, prefix) {
+  download(fileName(prefix, "model", jobId, "glb"), new Blob([glbBuffer], { type: "model/gltf-binary" }));
 }
 
 export function buildChanges(toolsJson, values, jobId, extra = {}) {
@@ -30,8 +38,8 @@ export function buildChanges(toolsJson, values, jobId, extra = {}) {
   };
 }
 
-export function exportChanges(toolsJson, values, jobId, extra) {
+export function exportChanges(toolsJson, values, jobId, extra, prefix) {
   const data = buildChanges(toolsJson, values, jobId, extra);
-  download(`degisiklikler_${jobId}.json`,
+  download(fileName(prefix, "degisiklikler", jobId, "json"),
     new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }));
 }

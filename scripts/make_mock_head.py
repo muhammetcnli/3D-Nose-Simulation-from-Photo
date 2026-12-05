@@ -96,6 +96,50 @@ def surface_point(V, x, y):
     return int(np.argmin(d))
 
 
+def look_camera(yaw_deg, dist=0.5, target=(0.0, 0.0, 0.02)):
+    """backend/cli.py ile aynı kural: x_cam = R·X + t (OpenCV), yaw=+45 → kamera +X'te (right45)."""
+    a = np.deg2rad(yaw_deg)
+    ry = np.array([[np.cos(a), 0, np.sin(a)], [0, 1, 0], [-np.sin(a), 0, np.cos(a)]])
+    R = np.diag([1.0, -1.0, -1.0]) @ ry.T
+    C = np.asarray(target) + ry @ np.array([0.0, 0.0, dist])
+    return R, -R @ C
+
+
+def synthetic_views(V, F, U, tex, out_dir):
+    """Bilinen kameralarla 'fotoğraf': her vertex dokudaki rengiyle, derinliğe göre boyanır.
+    Ön yüzün kanıt modu bu kameralarla mesh'i bu görüntülere birebir oturtmalı (dönüşüm testi)."""
+    W, H, f = 1200, 1600, 2600.0
+    K = np.array([[f, 0, W / 2], [0, f, H / 2], [0, 0, 1]])
+    texa = np.asarray(tex)
+    T = texa.shape[0]
+    col = texa[np.clip(((1 - U[:, 1]) * T).astype(int), 0, T - 1), np.clip((U[:, 0] * T).astype(int), 0, T - 1)]
+    vn = np.zeros_like(V, dtype=np.float64)
+    fn = np.cross(V[F[:, 1]] - V[F[:, 0]], V[F[:, 2]] - V[F[:, 0]])
+    for k in range(3):
+        np.add.at(vn, F[:, k], fn)
+    vn /= np.linalg.norm(vn, axis=1, keepdims=True) + 1e-12
+    (out_dir / "views").mkdir(parents=True, exist_ok=True)
+    views = []
+    for name, yaw in (("front", 0), ("right45", 45), ("left45", -45)):
+        R, t = look_camera(yaw)
+        pc = V @ R.T + t
+        vis = ((vn @ R.T) * -pc).sum(1) > 0
+        uv = (pc @ K.T)[:, :2] / pc[:, 2:3]
+        img = np.full((H, W, 3), 236, np.uint8)
+        order = np.argsort(-pc[:, 2])                       # uzaktan yakına: yakın olan üstte kalır
+        order = order[vis[order]]
+        x = np.round(uv[order, 0]).astype(int); y = np.round(uv[order, 1]).astype(int)
+        for dx in (-2, -1, 0, 1, 2):
+            for dy in (-2, -1, 0, 1, 2):
+                xx, yy = x + dx, y + dy
+                ok = (xx >= 0) & (xx < W) & (yy >= 0) & (yy < H)
+                img[yy[ok], xx[ok]] = col[order[ok]]
+        Image.fromarray(img).save(out_dir / "views" / f"{name}.jpg", quality=90)
+        views.append({"name": name, "width": W, "height": H, "K": K.round(3).tolist(),
+                      "R": R.round(6).tolist(), "t": t.round(6).tolist(), "reproj_px": 0.0})
+    return views
+
+
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
     V, F, U = build_mesh()
@@ -177,7 +221,8 @@ def main():
              "values": {"dorsal_hump": -2, "tip_width": -1, "alar_base": -2, "dorsum_width": -1}},
         ],
     }
-    report = {"mock": True, "warnings": [], "timings": {},
+    views = synthetic_views(V.astype(np.float64), F, U, tex, OUT)
+    report = {"mock": True, "warnings": [], "timings": {}, "views": views,
               "accuracy": {"reproj_px_mean": 2.1, "silhouette_err_mm": 0.8, "intercanthal_mm": wid("en_l", "en_r")}}
 
     mesh = trimesh.Trimesh(V, F, process=False,

@@ -6,12 +6,13 @@ import { Viewer } from "./viewer.js";
 import { VIEWS } from "./views.js";
 import { ToolPanel } from "./tools.js";
 import { History, isZero } from "./history.js";
-import { exportGlb, exportChanges } from "./exporter.js";
+import { exportGlb, exportChanges, fileName } from "./exporter.js";
 import { SLOT_TITLE } from "./upload.js";
 import { computeMetrics, metricDefs, inRange } from "./metrics.js";
 import { verifyTools } from "./verify.js";
 import { showPhoneDialog, JobWatcher, isTouchDevice } from "./phone.js";
 import { buildPafta, downloadPafta, printPafta } from "./pafta.js";
+import { ProofController } from "./proof.js";
 import { fmtNumber, fmtValue, fmtSeconds } from "./format.js";
 
 const $ = (id) => document.getElementById(id);
@@ -91,6 +92,53 @@ function startWatcher() {
   if (!isTouchDevice()) watcher.start();
 }
 if (isTouchDevice()) $("btn-phone").classList.add("hidden");
+
+// ---------------------------------------------------------------- toplu seçim
+function bulkAssign(fileList) {
+  const files = [...fileList];
+  if (!files.length) return;
+  const { assigned, unmatched } = uploader.assignMany(files);
+  const box = $("bulk-report");
+  box.classList.toggle("hidden", unmatched.length === 0);
+  box.innerHTML = unmatched.length
+    ? `<b>${assigned.length} dosya yerleşti.</b> Adından alanı anlaşılamayanlar (elle ilgili alana bırakın): ` +
+      unmatched.map((n) => `<code>${n.replace(/</g, "&lt;")}</code>`).join(", ")
+    : "";
+}
+$("btn-bulk").addEventListener("click", () => $("bulk-input").click());
+$("bulk-input").addEventListener("change", (e) => { bulkAssign(e.target.files); e.target.value = ""; });
+const upScreen = $("screen-upload");
+upScreen.addEventListener("dragover", (e) => { e.preventDefault(); upScreen.classList.add("drag-over"); });
+upScreen.addEventListener("dragleave", (e) => { if (!upScreen.contains(e.relatedTarget)) upScreen.classList.remove("drag-over"); });
+upScreen.addEventListener("drop", (e) => {
+  e.preventDefault(); upScreen.classList.remove("drag-over");
+  bulkAssign(e.dataTransfer.files);
+});
+
+// ---------------------------------------------------------------- sistem durumu (sahte pipeline / ısınma)
+async function pollHealth() {
+  let h;
+  try { h = await (await fetch("/api/health", { cache: "no-store" })).json(); }
+  catch { setTimeout(pollHealth, 3000); return; }
+  const box = $("sys-status");
+  let cls = "", msg = "";
+  if (h.mock) {
+    cls = "error";
+    msg = "⚠ SAHTE PIPELINE çalışıyor: gerçek model üretilmez. " +
+      (h.missing_assets?.length ? `Eksik dosyalar: ${h.missing_assets.join(", ")}.` : "Sunucu NOSE_MOCK=1 ile başlatılmış.");
+  } else if (h.warm === "running") {
+    cls = "info"; msg = "Sistem ısınıyor… İlk model, ısınma bitince hızlı başlar.";
+  } else if (h.warm === "ready") {
+    cls = "ok"; msg = `✓ Sistem hazır (ısınma ${String(h.warm_s).replace(".", ",")} sn).`;
+  } else if (h.warm === "failed") {
+    cls = "warn"; msg = "Isınma başarısız oldu; ilk model yavaş olabilir. Sunucu loguna bakın.";
+  }
+  box.className = `msg-box ${cls}`;
+  box.textContent = msg;
+  box.classList.toggle("hidden", !msg);
+  if (!h.mock && (h.warm === "running" || h.warm === "idle")) setTimeout(pollHealth, 2000);
+}
+pollHealth();
 $("btn-phone").addEventListener("click", () => showPhoneDialog($("phone-dialog")));
 
 $("btn-retry").addEventListener("click", () => { history.replaceState(null, "", location.pathname); show("screen-upload"); startWatcher(); });
@@ -106,8 +154,20 @@ async function openModel(jobId, job, t0) {
   const info = await viewer.load(glb, tools);
 
   state.history = new History(Object.fromEntries(tools.tools.map((t) => [t.id, 0])));
+  if (!state.proof) {
+    state.proof = new ProofController({
+      viewer,
+      els: { bar: $("proof-bar"), views: $("proof-views"), opacity: $("proof-opacity"), after: $("btn-proof-after"),
+             acc: $("proof-acc"), status: $("proof-status"), button: $("btn-proof-mode") },
+      getValues: () => state.panel.getValues(),
+      setCurtainVisible: () => setMode("proof"),
+    });
+  }
+  if (viewer.mode === "proof") setMode("single");
+  await state.proof.setJob(jobId, report);
+
   state.panel = new ToolPanel($("tool-list"), viewer, tools, {
-    onCommit: (values) => { state.history.push(values); refreshButtons(); },
+    onCommit: (values) => { state.history.push(values); refreshButtons(); state.proof?.onValuesChanged(); },
     onChange: () => { refreshButtons(); refreshMetrics(); },
   });
   buildPresets(tools.presets || []);
@@ -154,7 +214,9 @@ const viewBtns = $("view-buttons");
 viewBtns.innerHTML = VIEWS.map((v) => `<button type="button" data-view="${v.id}" title="Kısayol: ${v.key}">${v.label}</button>`).join("");
 viewBtns.addEventListener("click", (e) => {
   const b = e.target.closest("button[data-view]");
-  if (b && state.viewer) state.viewer.goTo(b.dataset.view);
+  if (!b || !state.viewer) return;
+  if (state.viewer.mode === "proof") setMode("single");
+  state.viewer.goTo(b.dataset.view);
 });
 
 const modeBtns = $("mode-buttons");
@@ -163,14 +225,18 @@ modeBtns.addEventListener("click", (e) => {
   if (b) setMode(b.dataset.mode);
 });
 
-function setMode(mode) {
+async function setMode(mode) {
   if (!state.viewer) return;
+  if (mode === "proof") {
+    if (!(await state.proof?.enter())) mode = "single";
+  } else state.proof?.leave();
   state.viewer.setMode(mode);
   for (const b of modeBtns.querySelectorAll("button")) b.classList.toggle("active", b.dataset.mode === mode);
-  const cmp = mode !== "single";
+  const proofAfter = mode === "proof" && !!state.proof?.state?.showAfter;
+  const cmp = mode === "side" || mode === "curtain" || proofAfter;
   $("label-left").classList.toggle("hidden", !cmp);
   $("label-right").classList.toggle("hidden", !cmp);
-  $("curtain-handle").classList.toggle("hidden", mode !== "curtain");
+  $("curtain-handle").classList.toggle("hidden", !(mode === "curtain" || proofAfter));
   $("viewport").classList.toggle("side", mode === "side");
   positionCurtain();
   refreshButtons();
@@ -186,15 +252,23 @@ $("light-buttons").addEventListener("click", (e) => {
 
 // Perde: sürüklenebilir dikey çizgi
 const handle = $("curtain-handle");
-function positionCurtain() {
-  handle.style.left = `${(state.viewer?.curtain ?? 0.5) * 100}%`;
+// Kanıt modunda perde fotoğrafın dikdörtgenine göre, diğer modlarda tüm viewport'a göre
+function curtainSpan() {
+  const v = state.viewer;
+  if (v?.mode === "proof" && v.proof) { const R = v.proofRect(); return { x: R.x, w: R.w }; }
+  return { x: 0, w: $("viewport").clientWidth };
 }
+function positionCurtain() {
+  const { x, w } = curtainSpan();
+  handle.style.left = `${x + (state.viewer?.curtain ?? 0.5) * w}px`;
+}
+window.addEventListener("resize", positionCurtain);
 handle.addEventListener("pointerdown", (e) => {
   e.preventDefault();
   handle.setPointerCapture(e.pointerId);
   const move = (ev) => {
-    const r = $("viewport").getBoundingClientRect();
-    state.viewer.setCurtain((ev.clientX - r.left) / r.width);
+    const r = $("viewport").getBoundingClientRect(), { x, w } = curtainSpan();
+    state.viewer.setCurtain((ev.clientX - r.left - x) / w);
     positionCurtain();
   };
   const up = () => { handle.removeEventListener("pointermove", move); handle.removeEventListener("pointerup", up); };
@@ -292,10 +366,11 @@ $("btn-heat").addEventListener("click", () => {
 });
 
 // ---------------------------------------------------------------- dışa aktar
-$("btn-export-glb").addEventListener("click", () => state.glb && exportGlb(state.glb, state.jobId));
+const prefix = () => $("export-prefix").value;
+$("btn-export-glb").addEventListener("click", () => state.glb && exportGlb(state.glb, state.jobId, prefix()));
 $("btn-export-json").addEventListener("click", () =>
   state.toolsJson && exportChanges(state.toolsJson, state.panel.getValues(), state.jobId,
-    { metricsBefore: state.metricsBefore, metricsAfter: state.metricsAfter }));
+    { metricsBefore: state.metricsBefore, metricsAfter: state.metricsAfter }, prefix()));
 
 // ---------------------------------------------------------------- pafta (F17)
 function makePafta() {
@@ -303,7 +378,10 @@ function makePafta() {
   return buildPafta(state.viewer, state.toolsJson, state.panel.getValues(),
     state.metricsBefore, state.metricsAfter, state.jobId);
 }
-$("btn-pafta-png").addEventListener("click", () => { const c = makePafta(); if (c) downloadPafta(c, state.jobId); });
+$("btn-pafta-png").addEventListener("click", () => {
+  const c = makePafta();
+  if (c) downloadPafta(c, state.jobId, fileName(prefix(), "pafta", state.jobId, "png"));
+});
 $("btn-pafta-print").addEventListener("click", () => { const c = makePafta(); if (c) printPafta(c); });
 
 // ---------------------------------------------------------------- klavye
