@@ -57,6 +57,17 @@ GENERIC_SIDE = (0.035, 0.050)  # m: kulaga bu uzakliga kadar kafanin yani (ten -
 GENERIC_TONE_BAND = 0.06    # m: ten rengi kulaklara bu uzakliktaki yuz texel'lerinden (yanak, sakal / golge eleniyor)
 GENERIC_TONE_Q = (0.5, 0.9) # parlaklik yuzdelikleri: sakal / golge (koyu) ve parlama disarida
 SEG_HAIR, SEG_BODY, SEG_FACE = 1, 2, 3   # preprocess.SEG_* (seg_masks PNG degerleri)
+# Sacla kapali kulak: kulak texel'lerinin fotograflarda (gorunurluk agirlikli) sac gorunen payi bu degerin
+# ustundeyse o kulak ten rengine boyanmaz, fotograf rengini (sac) korur. Karar kulak basina: kisa sacli birinde
+# kulak ust kenarina kayan birkac sac pikseli (eski "kulakta sac teli" sorunu) karari degistirmez.
+GENERIC_EAR_HAIR = 0.5
+# Ten dolgusuna pisirilen golge: goruntuleyici dokuyu isiksiz cizer (isik fotograftan gelir), duz renkli kulak ve
+# boyun kartondan kesilmis gibi durur. Fotograftaki gibi onden-yukaridan isik (Lambert, sarmal) x ortam golgesi (AO);
+# yanagin (ten renginin alindigi yer) golgesine gore normalize: yanak = 1, kulak kivrimlari / cene alti koyulasir.
+GENERIC_LIGHT = (0.0, 0.45, 1.0)     # kafa uzayi: +Y yukari, +Z ileri
+GENERIC_AMBIENT, GENERIC_WRAP = 0.45, 0.4
+GENERIC_AO_RAYS, GENERIC_AO_DIST, GENERIC_AO_STRENGTH = 48, 0.03, 0.6  # vertex basina isin, m, en fazla karartma
+GENERIC_SHADE_CLIP = (0.45, 1.12)
 
 
 # ----------------------------------------------------------------------------- yardimcilar
@@ -141,6 +152,9 @@ def bake(fit_npz_path: str | Path, debug: bool = False) -> np.ndarray:
           + ", uyum " + ", ".join(f"{k} {a:.2f}" + ("" if info["view_factor"][k] == 1 else f" (x{info['view_factor'][k]:.2f})")
                                    for k, a in info["agreement"].items())
           + ", sure " + ", ".join(f"{k} {v:.1f}" for k, v in info["time"].items()) + " sn")
+    if "ear_hair" in info:
+        print("[texture] kulak sac payi " + ", ".join(f"{k} {f:.2f}" for k, f in info["ear_hair"].items())
+              + f" (> {GENERIC_EAR_HAIR}: sacla kapali, ten dolgusu yok)")
     if debug:
         write_debug("", verts, faces, uvd, tex, info)
     return tex
@@ -219,6 +233,35 @@ def view_agreement(geo: np.ndarray, face_t: np.ndarray, mask: np.ndarray, u: np.
     return float((geo[sel] * (mask[yi, ui] > 127)).sum() / tot)
 
 
+def generic_shade(scene, verts: np.ndarray, vn: np.ndarray, tri: np.ndarray, b: np.ndarray, N: np.ndarray,
+                  sel: np.ndarray, ref: np.ndarray) -> np.ndarray:
+    """Ten dolgusu icin texel basina golge carpani (sel disi 1). ref: normalize edilecek texel'ler (yanak).
+
+    Lambert texel normaliyle; AO vertex basina (pürüzsüz, gurultusuz) hesaplanip barisentrik dagitilir."""
+    L = np.asarray(GENERIC_LIGHT, np.float64)
+    L /= np.linalg.norm(L)
+    lam = np.clip((N @ L + GENERIC_WRAP) / (1.0 + GENERIC_WRAP), 0.0, 1.0)
+    base = GENERIC_AMBIENT + (1.0 - GENERIC_AMBIENT) * lam
+    vsel = np.unique(tri[sel])                                 # golgesi gereken texel'lerin vertex'leri
+    ao_v = np.ones(len(verts))
+    if len(vsel):
+        rng = np.random.default_rng(0)                          # tekrarlanabilir
+        n = len(vsel) * GENERIC_AO_RAYS
+        nv = np.repeat(vn[vsel], GENERIC_AO_RAYS, 0)
+        r = rng.normal(size=(n, 3))
+        d = nv + r / np.maximum(np.linalg.norm(r, axis=1, keepdims=True), 1e-12)   # kosinus agirlikli yarikure
+        d /= np.maximum(np.linalg.norm(d, axis=1, keepdims=True), 1e-12)
+        org = np.repeat(verts[vsel], GENERIC_AO_RAYS, 0) + nv * 5e-4
+        th = scene.cast_rays(o3d.core.Tensor(np.concatenate([org, d], 1).astype(np.float32)))["t_hit"].numpy()
+        hit = (th < GENERIC_AO_DIST).reshape(len(vsel), GENERIC_AO_RAYS).mean(1)
+        ao_v[vsel] = 1.0 - GENERIC_AO_STRENGTH * hit
+    ao = (ao_v[tri] * b).sum(1)
+    ref_v = float(np.median(base[ref])) if ref.any() else 1.0
+    out = np.ones(len(N))
+    out[sel] = np.clip(base[sel] * ao[sel] / max(ref_v, 1e-6), *GENERIC_SHADE_CLIP)
+    return out
+
+
 def bake_views(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict], debug: bool = True,
                nose_idx: np.ndarray | None = None) -> tuple[np.ndarray, dict]:
     """Doku uret. verts (5023,3) kisinin mesh'i, faces FLAME ucgenleri (UV ucgen sirasi ile ayni).
@@ -261,9 +304,12 @@ def bake_views(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict
     generic = len(verts) == 5023 and all(v.get("seg") is not None for v in views)   # FLAME mesh + seg haritalari
     if generic:
         sm = lambda x: (lambda c: c * c * (3 - 2 * c))(np.clip(x, 0.0, 1.0))
-        reg = np.unique(np.concatenate([flame_mask(k) for k in GENERIC_MASKS]))
-        d_reg = cKDTree(verts[reg]).query(verts, k=1)[0]
-        keep = (sm(d_reg / GENERIC_RAMP)[tri] * b).sum(1)              # 0: kulak / boyun, 1: fotograf
+        ear_t = {}                                                       # texel kulak icinde mi (kulak basina)
+        for k in ("left_ear", "right_ear"):
+            in_k = np.zeros(len(verts))
+            in_k[flame_mask(k)] = 1.0
+            ear_t[k] = (in_k[tri] * b).sum(1) > 0.5
+        hacc, hsum = np.zeros(len(P)), np.zeros(len(P))                 # sac payi (gorunurluk agirlikli)
         ears = np.concatenate([flame_mask("left_ear"), flame_mask("right_ear")])
         d_ear = cKDTree(verts[ears]).query(verts, k=1)[0]
         face_v = sm(1.0 - cKDTree(verts[face]).query(verts, k=1)[0] / GENERIC_FACE_RAMP)
@@ -314,6 +360,9 @@ def bake_views(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict
         geo = np.where(vis & photo_ok, cos ** POW, 0.0)          # maskesiz agirlik (uyum olcumu icin)
         if "90" in str(v["name"]):
             geo *= profile_w
+        if generic:
+            hacc += geo * render.sample_bilinear((v["seg"] == SEG_HAIR).astype(np.float32), u, y)
+            hsum += geo
         w = geo * m
         info["agreement"][v["name"]] = view_agreement(geo, face_t, v["mask"], u, y)
         sel = w > 1e-4
@@ -336,6 +385,17 @@ def bake_views(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict
                 tone_w[sel] += k * ws * tsel
             wsum[sel] += k * ws
         info["coverage"][name] = float(sel.mean()) if k > 0 else 0.0
+    if generic:                                                 # kulak / boyun bolgesi; sacla kapali kulak haric
+        info["ear_hair"], skip = {}, []
+        for k, et in ear_t.items():
+            s_ = hsum[et].sum()
+            frac = float(hacc[et].sum() / s_) if s_ > 1e-6 else 0.0
+            info["ear_hair"][k] = round(frac, 3)
+            if frac > GENERIC_EAR_HAIR:
+                skip.append(k)
+        reg = np.unique(np.concatenate([flame_mask(k) for k in GENERIC_MASKS if k not in skip]))
+        d_reg = cKDTree(verts[reg]).query(verts, k=1)[0]
+        keep = (sm(d_reg / GENERIC_RAMP)[tri] * b).sum(1)              # 0: kulak / boyun, 1: fotograf
     t2 = time.perf_counter()
 
     seen = wsum > 1e-4
@@ -348,7 +408,8 @@ def bake_views(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict
             lum = c @ np.array([0.299, 0.587, 0.114])
             lo, hi = np.quantile(lum, GENERIC_TONE_Q)
             tone = c[(lum >= lo) & (lum <= hi)].mean(0)
-        acc += tone_w[:, None] * tone[None]
+        shade = generic_shade(scene, verts, vn, tri, b, N, (tone_w > 0) | (keep < 0.999), src)
+        acc += tone_w[:, None] * (shade[:, None] * tone[None])
         info["generic_tone"] = tone
     # Gorulmeyen yerlerin dolgu rengi: yalniz yuz (ten) bolgesinin ortalamasi, sac karismasin
     skin = seen & face[tri].all(1)
@@ -359,7 +420,7 @@ def bake_views(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict
     fill = mesh_fill(len(verts), faces, tri, b, acc, wsum, seen, mean)
     col = (acc + PRIOR * fill) / (wsum + PRIOR)[:, None]      # yumusak gecis
     if generic:
-        col = keep[:, None] * col + (1.0 - keep)[:, None] * tone[None]
+        col = keep[:, None] * col + (1.0 - keep)[:, None] * (shade[:, None] * tone[None])
     tex = np.zeros((S, S, 3), np.float32)
     tex[rr, cc] = col
     tex = push_pull(tex, valid)

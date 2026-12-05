@@ -287,6 +287,12 @@ Bu yüzden sıra önemli değildir. Başka araç aktif değilken ağırlığı 1
      derisi) kendi rengi yerine bu ten rengini verir. Saç pikselleri kendi rengini verir, kıyafet ve arka plan
      hiç renk vermez.
    - Yüz maskesi, alın ve kafanın tepesi değişmez. Burun texel'leri ve render'daki burun pikselleri bire bir aynıdır.
+   - Ten dolgusu düz renk değil, gölgeli: görüntüleyici dokuyu ışıksız çizdiği için düz kulak karton gibi duruyordu.
+     Önden-yukarıdan ışık (Lambert, `GENERIC_LIGHT`) × ortam gölgesi (AO, vertex başına 48 ışın, 3 cm) pişirilir;
+     yanağın gölgesine göre normalize edilir (yanak = 1), kulak kıvrımları ve çene altı okunur.
+   - Saçla kapalı kulak: kulak texel'lerinin fotoğraflarda saç görünen payı (`GENERIC_EAR_HAIR` = 0.5) aşılırsa o
+     kulak ten dolgusu almaz, fotoğraftaki saçı korur. Karar kulak başına; kulak kenarına kayan birkaç saç pikseli
+     kararı değiştirmez. Pay `report.json` → `texture.ear_hair` (ekipte 0.02–0.19).
 8. `out/debug/` altına doku ve görüş başına ağırlık haritaları yazılır.
 
 **`tools.py`**: bölüm 4'teki ağırlıkları, referans noktalarını, Python referans deformasyonunu ve testini içerir.
