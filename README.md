@@ -121,6 +121,7 @@ Her adım hata verirse bir yedeğe düşer ve kullanıcıya uyarı gösterir. Ö
 | Pillow, pillow-heif | HPND / BSD-3 (libheif LGPL) | Evet |
 | FastAPI, uvicorn, python-multipart | MIT / BSD | Evet |
 | Three.js, Vite, qrcode | MIT | Evet |
+| Schibsted Grotesk yazı tipi (`@fontsource-variable/schibsted-grotesk`, ön yüze gömülü) | SIL OFL 1.1 | Evet (yazı tipi tek başına satılamaz) |
 
 Ticari kullanıma kapalı hiçbir model ya da veri kullanılmadı. FLAME'in hazır doku verisi (CC BY-NC-SA) **kullanılmadı**: doku kişinin kendi fotoğraflarından üretilir.
 
