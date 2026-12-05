@@ -6,10 +6,9 @@
 #   uv pip install --python backend\.venv "$env:USERPROFILE\Downloads\torch-<sürüm>+cu126-cp312-cp312-win_amd64.whl"
 # Kurulum ~4.5 GB yer ister; diskte yer yoksa uv "Diskte yeterli yer yok" (os error 112) verir.
 #
-# Model dosyaları repoda yok, assets/flame/ altına elle konur (bkz. docs/roadmap/muhammet.md):
-#   flame2023_Open.pkl, FLAME_masks.pkl, mediapipe_landmark_embedding.npz,
-#   face_landmarker.task, selfie_multiclass_256x256.tflite
-# MediaPipe modelleri Google'ın resmi adresinden (PowerShell, repo kökünde):
+# Model dosyaları assets/flame/ altında git'te (lisanslar: assets/flame/README.md). Yalnız uv.npz üretilir:
+#   python -m backend.uv
+# MediaPipe modelleri bozulursa Google'ın resmi adresinden yeniden (PowerShell, repo kökünde):
 #   Invoke-WebRequest https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task -OutFile assets/flame/face_landmarker.task
 #   Invoke-WebRequest https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite -OutFile assets/flame/selfie_multiclass_256x256.tflite
 

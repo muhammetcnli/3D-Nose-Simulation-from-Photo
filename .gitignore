@@ -9,8 +9,11 @@ node_modules/
 dist/
 frontend/dist/
 
-# Model dosyaları (herkes FLAME sitesinden kendisi indirir) ve üretilen çıktılar (docs/ARCHITECTURE.md bölüm 9)
-assets/
+# Model dosyaları: assets/flame/ git'te (lisanslar assets/flame/README.md). uv.npz üretilir (python -m backend.uv),
+# 64 MB olduğu için izlenmez. Üretilen çıktılar (docs/ARCHITECTURE.md bölüm 9) izlenmez.
+assets/*
+!assets/flame/
+assets/flame/uv.npz
 out/
 *.glb
 

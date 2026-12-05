@@ -333,7 +333,7 @@ Kural: bir farklılaştırıcı yarım kalırsa arayüzden gizlenir, demoda yar�
 - Kişiye özel yol haritaları: `docs/roadmap/muhammet.md`, `docs/roadmap/eren.md`, `docs/roadmap/salih.md`.
 - Her modül `out/debug/<modül>_*.png` üretir. M0, M1 ve M2'de debug görselleri ekipçe birlikte kontrol edilir.
 - Sözleşme (bölüm 3–4) değişikliği gerekirse önce bu dosya güncellenir, sonra kod.
-- `out/` ve `assets/` klasörlerini `git add` etmeyin.
+- `out/` klasörünü `git add` etmeyin. `assets/flame/` git'te (lisanslar `assets/flame/README.md`); `uv.npz` hariç, onu `python -m backend.uv` üretir.
 
 ---
 
