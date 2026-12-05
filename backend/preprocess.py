@@ -8,7 +8,10 @@
 - landmarks (478, 3) piksel (x, y) + MediaPipe göreli z (piksel ölçeğinde); güvenilmezse None
 - R_init (3, 3): model → kamera (OpenCV) dönüşümünün başlangıç tahmini, yaw / pitch (derece)
 - person_mask, face_mask (yüz derisi ∪ burun), nose_mask, head_mask: uint8 0/255
+  burun maskesi: ön/45°'de MediaPipe mesh üçgenlerinden, profilde nasion-subnasale arası profil bölgesi
 - profile (H,): ±90° görüşlerde satır başına yüzün en dış x'i (burunun baktığı yön), yoksa NaN
+- profile_points: ±90° görüşlerde profil eğrisinden pronasale, nasion, glabella, subnasale, labrale_sup (x, y)
+  (MediaPipe tam profilde yüz bulamaz; bu noktalar fit.py'de 90° kamerasını, nose.py'de burun satırlarını verir)
 - warnings: kullanıcıya gidecek Türkçe uyarılar
 
 Yaw işareti sözleşmeyle aynı: right45 ≈ +45 (baş kişinin sağına dönük, burun görüntünün solunda).
@@ -24,7 +27,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageOps
 
-from backend.flame import ASSETS, MP_NOSE, REPO_ROOT, get_flame
+from backend.flame import ASSETS, REPO_ROOT, get_flame
 
 try:  # HEIC (iPhone) desteği
     import pillow_heif
@@ -47,6 +50,18 @@ YAW_MIN_45, YAW_MAX_45 = 15.0, 70.0
 YAW_MIN_RELIABLE_90 = 55.0  # 90° görüşte bundan küçük yaw bulunursa landmark'lar yanlış yüze aittir
 
 SEG_BG, SEG_HAIR, SEG_BODY, SEG_FACE, SEG_CLOTHES, SEG_OTHER = range(6)
+
+# MediaPipe burun bölgesi: dış hat (simetrik çiftler, görsel olarak seçildi) + hattın içindeki noktalar
+# (3 test kişisinin ön fotoğrafında aynı 66 nokta). Maske bu noktaların mesh üçgenlerinden doldurulur;
+# dış bükey zarf 45°'de burunla yanak arasındaki çukuru da dolduruyordu.
+MP_NOSE_OUTLINE = (168, 417, 351, 412, 399, 437, 420, 429, 279, 358, 294, 327, 326, 2,
+                   97, 98, 64, 129, 49, 209, 198, 217, 174, 188, 122, 193)
+MP_NOSE_INNER = (1, 3, 4, 5, 6, 19, 20, 44, 45, 48, 51, 59, 60, 75, 79, 94, 99, 115, 125, 131, 134, 141,
+                 166, 195, 196, 197, 218, 219, 220, 235, 236, 237, 238, 239, 240, 241, 242, 248, 250, 274,
+                 275, 278, 281, 289, 290, 305, 309, 328, 344, 354, 360, 363, 370, 392, 419, 438, 439, 440,
+                 455, 456, 457, 458, 459, 460, 461, 462)
+NOSE_DILATE_FRAC = 0.003     # burun maskesi genişletmesi (uzun kenarın oranı, 1600 px'te ~5 px)
+HEAD_CROP_MARGIN = 1.3       # ikinci segmentasyon geçişi için baş kutusunun büyütülmesi
 
 # OpenGL (MediaPipe kamera) → OpenCV kamera
 _GL2CV = np.diag([1.0, -1.0, -1.0])
@@ -124,6 +139,8 @@ class ViewData:
     face_mask: np.ndarray | None = None
     nose_mask: np.ndarray | None = None
     profile: np.ndarray | None = None
+    profile_points: dict = field(default_factory=dict)   # ±90°: pronasale, glabella, nasion, subnasale, labrale_sup (x, y)
+    facing_left: bool | None = None                      # ±90°: burun görüntünün solunda mı
     sharpness: float | None = None
     face_frac: float | None = None
     warnings: list = field(default_factory=list)
@@ -153,6 +170,81 @@ def _largest_component(mask: np.ndarray) -> np.ndarray:
     return np.where(lab == k, 255, 0).astype(np.uint8)
 
 
+def _nose_triangles(tessellation) -> np.ndarray:
+    """MediaPipe mesh'inde 3 köşesi de burun bölgesinde olan üçgenler (kenar grafındaki 3'lü klikler)."""
+    region = set(MP_NOSE_OUTLINE) | set(MP_NOSE_INNER)
+    adj = {i: set() for i in region}
+    for c in tessellation:
+        if c.start in region and c.end in region:
+            adj[c.start].add(c.end)
+            adj[c.end].add(c.start)
+    tris = {tuple(sorted((a, b, c))) for a in region for b in adj[a] for c in adj[a] & adj[b]}
+    return np.array(sorted(tris), dtype=np.int64)
+
+
+def _profile_points(prof: np.ndarray, face_skin: np.ndarray, facing_left: bool) -> dict:
+    """Profil eğrisinden burun noktaları: pronasale (en dış), nasion (uç-alın kirişinin en derin noktası), glabella,
+    subnasale (uç-dudak kirişinin en derin noktası), labrale_sup (üst dudağın en dışı)."""
+    from scipy.ndimage import gaussian_filter1d
+
+    rows = np.flatnonzero(face_skin.any(1))
+    if len(rows) < 50:
+        return {}
+    top, bot = rows[0], rows[-1]
+    hf = bot - top
+    o = -prof if facing_left else prof.copy()            # dışarı doğru koordinat (büyük = burun yönü)
+    ys = np.arange(len(o))
+    ok = ~np.isnan(o)
+    if ok.sum() < 50:
+        return {}
+    o = np.interp(ys, ys[ok], o[ok])
+    o = gaussian_filter1d(o, sigma=max(1.5, 0.004 * hf))
+
+    def arg(fn, a, b):
+        a, b = int(max(a, top)), int(min(b, bot))
+        if b - a < 3:
+            return None
+        return a + int(fn(o[a:b]))
+
+    tip = arg(np.argmax, top + 0.15 * hf, top + 0.75 * hf)   # alt kısım (çene/sakal) hariç
+    if tip is None:
+        return {}
+
+    def concave(a, b):
+        """a-b kirişinin en çok içeride kalan noktası (kirişe göre en derin çukur)."""
+        a, b = int(a), int(b)
+        if b - a < 3:
+            return None
+        y = np.arange(a, b + 1)
+        chord = o[a] + (o[b] - o[a]) * (y - a) / (b - a)
+        return a + int(np.argmax(chord - o[a:b + 1]))
+
+    # nasion: uç ile alnı birleştiren kirişin en derin noktası (alın eğimi ve kaş çıkıntısından bağımsız)
+    forehead = int(max(top, tip - 0.50 * hf))
+    nasion = concave(forehead, tip)
+    glabella = arg(np.argmax, forehead, nasion) if nasion is not None else None
+    # burnun hemen altı hâlâ dudaktan önde olduğu için sıra: uç altındaki çukur → onun altındaki ilk
+    # çıkıntı (üst dudak, labrale_sup) → uç ile dudak kirişinin en derin noktası (subnasale)
+    dip = arg(np.argmin, tip + 0.02 * hf, tip + 0.15 * hf)
+    lab = arg(np.argmax, dip, dip + 0.12 * hf) if dip is not None else None
+    sub = concave(tip, lab) if lab is not None else None
+    pts = {"pronasale": tip, "glabella": glabella, "nasion": nasion, "subnasale": sub, "labrale_sup": lab}
+    return {k: (float(prof[y]) if not np.isnan(prof[y]) else float(-o[y] if facing_left else o[y]), float(y))
+            for k, y in pts.items() if y is not None}
+
+
+def _fill_profile_nose(mask: np.ndarray, prof: np.ndarray, pp: dict) -> None:
+    """Profilde burun bölgesi: nasion-subnasale arası profil eğrisi ile iki noktayı birleştiren kirişin arası."""
+    y0, y1 = int(pp["nasion"][1]), int(pp["subnasale"][1])
+    ys = np.arange(y0, y1 + 1)
+    xs = prof[ys]
+    keep = ~np.isnan(xs)
+    curve = np.stack([xs[keep], ys[keep]], 1)
+    if len(curve) < 3:
+        return
+    cv2.fillPoly(mask, [np.round(curve).astype(np.int32)], 255)   # kiriş: son noktadan ilke kapanış
+
+
 class Preprocessor:
     """MediaPipe modellerini bir kez yükler (sunucu açılışında)."""
 
@@ -173,7 +265,7 @@ class Preprocessor:
             base_options=BaseOptions(model_asset_buffer=sg_buf),
             output_category_mask=True, output_confidence_masks=False))
         fl = get_flame()
-        self.mp_nose = np.array(MP_NOSE)
+        self.nose_tris = _nose_triangles(vision.FaceLandmarksConnections.FACE_LANDMARKS_TESSELATION)
         self.mp_embedded = fl.lmk_mp_index
         self.mp_embedded_nose = fl.lmk_mp_index[fl.lmk_is_nose]
 
@@ -185,8 +277,10 @@ class Preprocessor:
         vd = ViewData(name=name, image=img, K=K, source=str(path))
         mp_img = self._mp.Image(image_format=self._mp.ImageFormat.SRGB, data=np.ascontiguousarray(img))
 
-        # segmentasyon
-        cat = self.segmenter.segment(mp_img).category_mask.numpy_view().reshape(H, W)
+        # segmentasyon: önce tüm görüntü, sonra baş bölgesi kırpılıp tekrar (model 256x256 çalışır; kırpınca
+        # etkin çözünürlük 2-4 kat artar, profil kenarı ~2 mm yerine ~0.5-1 mm hassasiyete iner)
+        cat = self._segment(img)
+        cat = self._refine_head(img, cat)
         person = _largest_component(np.where(cat != SEG_BG, 255, 0).astype(np.uint8))
         head = np.where(np.isin(cat, (SEG_HAIR, SEG_FACE)) & (person > 0), 255, 0).astype(np.uint8)
         head = _largest_component(head) if head.any() else head
@@ -212,19 +306,47 @@ class Preprocessor:
         # burun maskesi (landmark varsa) ve yüz maskesi
         nose = np.zeros((H, W), np.uint8)
         if vd.lmk_ok:
-            hull = cv2.convexHull(vd.landmarks[self.mp_nose, :2].astype(np.float32)).astype(np.int32)
-            cv2.fillConvexPoly(nose, hull, 255)
-            r = max(3, int(0.01 * max(H, W)))
-            nose = cv2.dilate(nose, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1)))
+            pts = vd.landmarks[:, :2]
+            cv2.fillPoly(nose, [np.round(pts[t]).astype(np.int32) for t in self.nose_tris], 255)
+
+        # profil (±90°): satır başına kişi maskesinin burun yönündeki en dış x'i + burun noktaları
+        if name.endswith("90") and head.any():
+            vd.facing_left = self._facing_left(name, face_skin, head)
+            vd.profile = self._profile(person, head, vd.facing_left)
+            vd.profile_points = _profile_points(vd.profile, face_skin, vd.facing_left)
+            if not vd.lmk_ok and {"nasion", "subnasale"} <= vd.profile_points.keys():
+                _fill_profile_nose(nose, vd.profile, vd.profile_points)
+
+        if nose.any():
+            r = max(2, int(NOSE_DILATE_FRAC * max(H, W)))
+            k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
+            nose = cv2.dilate(nose, k)
         vd.nose_mask = nose
         vd.face_mask = np.maximum(face_skin, nose)
 
-        # profil eğrisi (±90°): baş satırlarında kişi maskesinin burun yönündeki en dış x'i
-        if name.endswith("90") and head.any():
-            vd.profile = self._profile(person, head, facing_left=self._facing_left(name, face_skin, head))
-
         self._quality(vd, face_skin)
         return vd
+
+    def _segment(self, img: np.ndarray) -> np.ndarray:
+        h, w = img.shape[:2]
+        mp_img = self._mp.Image(image_format=self._mp.ImageFormat.SRGB, data=np.ascontiguousarray(img))
+        return self.segmenter.segment(mp_img).category_mask.numpy_view().reshape(h, w).copy()
+
+    def _refine_head(self, img: np.ndarray, cat: np.ndarray) -> np.ndarray:
+        """Baş kutusunu kare kırpıp yeniden segmente eder, sonucu yerine yapıştırır."""
+        head = np.isin(cat, (SEG_HAIR, SEG_FACE)).astype(np.uint8) * 255
+        if not head.any():
+            return cat
+        ys, xs = np.nonzero(_largest_component(head))
+        H, W = cat.shape
+        cx, cy = (xs.min() + xs.max()) / 2, (ys.min() + ys.max()) / 2
+        half = HEAD_CROP_MARGIN * max(xs.max() - xs.min(), ys.max() - ys.min()) / 2
+        x0, x1 = int(max(0, cx - half)), int(min(W, cx + half))
+        y0, y1 = int(max(0, cy - half)), int(min(H, cy + half))
+        if (x1 - x0) * (y1 - y0) > 0.8 * H * W:      # baş zaten kadrajı dolduruyorsa kazanç yok
+            return cat
+        cat[y0:y1, x0:x1] = self._segment(img[y0:y1, x0:x1])
+        return cat
 
     @staticmethod
     def _facing_left(name: str, face_skin: np.ndarray, head: np.ndarray) -> bool:
@@ -404,6 +526,10 @@ def debug_image(v: ViewData, embedded: np.ndarray, embedded_nose: np.ndarray) ->
         ys = np.flatnonzero(~np.isnan(v.profile))
         pts = np.stack([v.profile[ys], ys], 1).astype(np.int32)
         cv2.polylines(img, [pts], False, (255, 0, 255), 2)
+    for k, (x, y) in v.profile_points.items():
+        cv2.circle(img, (int(x), int(y)), 7, (0, 0, 255), -1)
+        cv2.putText(img, k, (int(x) + (12 if not v.facing_left else -12 - 11 * len(k)), int(y) + 6),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2, cv2.LINE_AA)
     lines = [f"{v.name}  f={v.f:.0f}px"]
     if v.yaw is not None:
         lines.append(f"yaw {v.yaw:+.1f}  pitch {v.pitch:+.1f}")
