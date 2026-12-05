@@ -154,6 +154,9 @@ async function openModel(jobId, job, t0) {
   const viewer = state.viewer;
   const info = await viewer.load(glb, tools);
   viewer.onTurntableStop = () => $("btn-turntable").setAttribute("aria-pressed", "false");
+  // ipucu: ilk sürükleme / yakınlaştırmada kaybolur
+  $("vp-hint").classList.remove("gone");
+  viewer.onInteract = () => $("vp-hint").classList.add("gone");
   $("btn-turntable").setAttribute("aria-pressed", "false");
   viewer.reveal();
 
@@ -245,6 +248,13 @@ async function setMode(mode) {
   $("label-right").classList.toggle("hidden", !cmp);
   $("curtain-handle").classList.toggle("hidden", !(mode === "curtain" || proofAfter));
   $("viewport").classList.toggle("side", mode === "side");
+  $("viewport").classList.toggle("curtain", mode === "curtain" || proofAfter);
+  // yan yana 2×2: alt satır sabit profil; satır ayracı ve etiketi yalnız yükseklik yetiyorsa (Viewer ile aynı ölçüt)
+  const vp = $("viewport"), grid = mode === "side" && vp.clientHeight >= 520 && vp.clientWidth / 2 >= 300;
+  vp.classList.toggle("grid", grid);
+  vp.style.setProperty("--split", `${Math.round(state.viewer.sideSplit() * 100)}%`);
+  $("label-profile").classList.toggle("hidden", !grid);
+  $("vp-hint").classList.toggle("hidden", mode !== "single");   // karşılaştırmada alt panellerin üstüne biniyordu
   positionCurtain();
   refreshButtons();
 }
@@ -276,9 +286,23 @@ function curtainSpan() {
 }
 function positionCurtain() {
   const { x, w } = curtainSpan();
-  handle.style.left = `${x + (state.viewer?.curtain ?? 0.5) * w}px`;
+  const hx = x + (state.viewer?.curtain ?? 0.5) * w;
+  handle.style.left = `${hx}px`;
+  // perdede etiketler tutamaçla birlikte gider: öncesi solunda, sonrası sağında
+  const L = $("label-left"), R = $("label-right");
+  if ($("viewport").classList.contains("curtain")) {
+    const vw = $("viewport").clientWidth;
+    L.style.left = `${Math.max(12, hx - L.offsetWidth - 34)}px`;
+    R.style.left = `${Math.min(vw - R.offsetWidth - 12, hx + 34)}px`;
+    R.style.right = "auto";
+  } else {
+    L.style.left = ""; R.style.left = ""; R.style.right = "";
+  }
 }
-window.addEventListener("resize", positionCurtain);
+window.addEventListener("resize", () => {
+  positionCurtain();
+  if (state.viewer?.mode === "side") setMode("side");   // 2×2 / 1×2 geçişi
+});
 handle.addEventListener("pointerdown", (e) => {
   e.preventDefault();
   handle.setPointerCapture(e.pointerId);

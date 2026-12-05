@@ -206,8 +206,16 @@ main { flex: 1; display: flex; min-height: 0; }
 .proof-acc { font-size: 13px; color: var(--indigo-ink); font-weight: 600; }
 
 .vp-label {
-  position: absolute; top: 66px; z-index: 3; padding: 6px 14px; border-radius: 999px;
-  font-weight: 700; font-size: 14px; pointer-events: none; box-shadow: var(--shadow);
+  position: absolute; top: 70px; z-index: 3; padding: 8px 18px; border-radius: 999px;
+  font-weight: 700; font-size: 16px; letter-spacing: .01em; pointer-events: none; box-shadow: var(--shadow);
+}
+.vp-label.profile {
+  top: calc(var(--split, 56%) + 12px); left: 50%; transform: translateX(-50%); padding: 5px 14px; font-size: 13px;
+  font-weight: 650; color: var(--ink-2); background: var(--glass-strong); border: 1px solid var(--glass-edge);
+}
+#viewport.grid::before {
+  content: ""; position: absolute; left: 0; right: 0; top: var(--split, 56%); height: 1px; z-index: 1;
+  background: rgba(255, 255, 255, .9); box-shadow: 0 0 0 1px rgba(23, 33, 43, .06); pointer-events: none;
 }
 .vp-label.left { left: 20px; background: var(--glass-strong); color: var(--graphite); border: 1px solid var(--glass-edge); }
 .vp-label.right, .vp-label.single { right: 20px; background: var(--indigo); color: #fff; }
@@ -219,13 +227,20 @@ main { flex: 1; display: flex; min-height: 0; }
   position: absolute; top: 0; bottom: 0; width: 44px; margin-left: -22px; cursor: ew-resize; z-index: 3;
   display: flex; align-items: center; justify-content: center; touch-action: none;
 }
-.curtain-handle::before { content: ""; position: absolute; top: 0; bottom: 0; left: 21px; width: 2px; background: #fff; box-shadow: 0 0 6px rgba(23, 33, 43, .25); }
+.curtain-handle::before { content: ""; position: absolute; top: 0; bottom: 0; left: 20px; width: 4px; border-radius: 2px; background: #fff; box-shadow: 0 0 0 1px rgba(23, 33, 43, .08), 0 0 10px rgba(23, 33, 43, .22); }
 .curtain-handle span {
-  position: relative; width: 44px; height: 44px; border-radius: 50%; display: grid; place-items: center;
-  background: var(--glass-strong); border: 1px solid var(--glass-edge); box-shadow: var(--shadow);
+  position: relative; width: 48px; height: 48px; border-radius: 50%; display: grid; place-items: center;
+  background: #fff; border: 2px solid var(--indigo); box-shadow: var(--shadow); transition: transform .15s ease;
 }
-.curtain-handle svg { width: 20px; height: 20px; fill: none; stroke: var(--ink); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
-.vp-hint { position: absolute; bottom: 18px; left: 50%; transform: translateX(-50%); color: var(--ink-3); font-size: 13px; pointer-events: none; z-index: 2; white-space: nowrap; }
+.curtain-handle:hover span, .curtain-handle:active span { transform: scale(1.08); }
+.curtain-handle svg { width: 22px; height: 22px; fill: none; stroke: var(--indigo); stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
+.vp-hint {
+  position: absolute; bottom: 18px; left: 50%; transform: translateX(-50%); color: var(--ink-2); font-size: 13px;
+  pointer-events: none; z-index: 2; white-space: nowrap; padding: 6px 14px; border-radius: 999px;
+  background: rgba(255, 255, 255, .6); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+  transition: opacity .5s ease;
+}
+.vp-hint.gone { opacity: 0; }
 .heat-legend {
   position: absolute; left: 16px; bottom: 16px; z-index: 3; width: 200px; padding: 10px 12px; border-radius: 14px; font-size: 12px;
   background: var(--glass-strong); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); border: 1px solid var(--glass-edge); box-shadow: var(--shadow);

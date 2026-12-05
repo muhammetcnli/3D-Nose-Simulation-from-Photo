@@ -715,7 +715,7 @@ def fit(views: dict, steps_rigid: int = STEPS_RIGID, steps_shape: int = STEPS_SH
             per.append(np.where(k >= 0, gm[np.clip(k, 0, len(gm) - 1)], np.nan))
     scalp_mm = 0.0
     if per:
-        import warnings as _pywarn                           # 'warnings' adi bu fonksiyonda uyari listesi
+        import warnings as _pywarn                          # 'warnings' bu fonksiyonda kullanici uyari listesi
         with _pywarn.catch_warnings():                       # hicbir gorusun kapsamadigi vertex: nan -> 0
             _pywarn.simplefilter("ignore", RuntimeWarning)
             d = np.nanmean(np.stack(per), 0)

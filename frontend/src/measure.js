@@ -13,7 +13,7 @@ function makeLabel() {
   tex.colorSpace = THREE.SRGBColorSpace;
   const mat = new THREE.SpriteMaterial({ map: tex, depthTest: false, transparent: true, sizeAttenuation: false });
   const s = new THREE.Sprite(mat);
-  s.scale.set(0.2, 0.033, 1);
+  s.scale.set(0.138, 0.0226, 1);   // ekran yüksekliğine oranla: profili örtmeyecek kadar küçük
   s.renderOrder = 1001;
   s.userData = { canvas, tex, text: "" };
   return s;
@@ -78,13 +78,14 @@ export class MeasureOverlay {
     this.ptGeom.attributes.position.needsUpdate = true;
 
     const L = this.labels, f = (v) => fmtNumber(v, 1);
-    L.nf.position.set(na[0], na[1] + 0.004, na[2] + 0.016);
+    // etiketler yüzün önünde (+z), çizgilerin yanında: profili örtmesin
+    L.nf.position.set(na[0], na[1] + 0.008, na[2] + 0.03);
     setLabel(L.nf, `Alın–burun ${f(metrics.nasofrontal_deg ?? 0)}°`);
-    L.nl.position.set(sn[0], sn[1] - 0.008, sn[2] + 0.016);
+    L.nl.position.set(sn[0], sn[1] - 0.012, sn[2] + 0.03);
     setLabel(L.nl, `Burun–dudak ${f(metrics.nasolabial_deg ?? 0)}°`);
-    L.len.position.set((na[0] + pr[0]) / 2, (na[1] + pr[1]) / 2 + 0.004, (na[2] + pr[2]) / 2 + 0.02);
+    L.len.position.set((na[0] + pr[0]) / 2, (na[1] + pr[1]) / 2 + 0.006, Math.max(na[2], pr[2]) + 0.024);
     setLabel(L.len, `Uzunluk ${f(metrics.nasal_length_mm ?? 0)} mm`);
-    L.proj.position.set(pr[0], pr[1] + 0.011, (pr[2] + acz) / 2);
+    L.proj.position.set(pr[0], pr[1] - 0.009, pr[2] + 0.022);
     setLabel(L.proj, `Çıkıklık ${f(metrics.tip_projection_mm ?? 0)} mm`);
   }
 }

@@ -5,6 +5,27 @@ import { ViewAnimator, VIEW_DISTANCE, viewOffset } from "./views.js";
 import { MeasureOverlay } from "./measure.js";
 
 export const HEAT_MAX_MM = 4;
+// Boynun alt ucu (mesh'in sınırı) düz bir levha gibi kesiliyordu: alttan bu kadar yukarıya (m) yumuşakça saydamlaşır.
+const NECK_FADE_M = 0.055;
+// Kadraj: baş (tepe → boynun solan kısmının üstü) görüntü yüksekliğinin bu kadarını kaplar.
+const HEAD_FILL = 0.8;
+// Yan yana 2×2: alt satırın sabit profil yakın çekimi (burun kökü – burun altı ortası, öne kaydırılmış)
+const PROFILE_DIST = 0.34;
+
+// Malzemeye boyun solması ekler (dokunun alfası etkilenmez; yalnız mesh'in alt kenarı).
+function addNeckFade(mat, uni) {
+  mat.transparent = true;
+  mat.onBeforeCompile = (sh) => {
+    sh.uniforms.uFadeLo = uni.lo;
+    sh.uniforms.uFadeHi = uni.hi;
+    sh.vertexShader = "varying float vFadeY;\n" + sh.vertexShader.replace(
+      "#include <begin_vertex>", "#include <begin_vertex>\n  vFadeY = position.y;");
+    sh.fragmentShader = "uniform float uFadeLo;\nuniform float uFadeHi;\nvarying float vFadeY;\n" + sh.fragmentShader.replace(
+      "#include <opaque_fragment>", "#include <opaque_fragment>\n  gl_FragColor.a *= smoothstep(uFadeLo, uFadeHi, vFadeY);");
+  };
+  mat.customProgramCacheKey = () => "neck-fade";
+  return mat;
+}
 
 // 0 mm: beyaz (doku olduğu gibi) → sarı → koyu kırmızı (HEAT_MAX_MM ve üstü)
 export function heatColor(t, out, o) {
@@ -46,12 +67,21 @@ export class Viewer {
     this.animator = new ViewAnimator(this.camera, this.controls);
     this.controls.autoRotateSpeed = 1.4;
     this.onTurntableStop = null;
+    this.onInteract = null;   // ilk kullanıcı etkileşimi (ipucunu gizlemek için)
     this.controls.addEventListener("start", () => {
+      this.onInteract?.();
       this.animator.anim = null;
       if (this.controls.autoRotate) { this.controls.autoRotate = false; this.onTurntableStop?.(); }
     });
 
     this.mode = "single"; // single | side | curtain
+    // Yan yana modun alt satırı: sabit profil kamerası (burun profili her zaman görünsün)
+    this.profileCam = new THREE.PerspectiveCamera(30, 1, 0.01, 10);
+    this.profileLight = this.headLight.clone();
+    this.profileLight.visible = false;
+    this.profileCam.add(this.profileLight);
+    this.scene.add(this.profileCam);
+    this.sideGrid = false;  // 2×2 düzen etkin mi (yükseklik yeterliyse)
     this.curtain = 0.5;   // 0–1, perdenin x konumu
     this.editedMesh = null;
     this.baseMesh = null;
@@ -94,8 +124,13 @@ export class Viewer {
       map.needsUpdate = true;
     }
     // Işık fotoğraflardan dokuya gömülü: aydınlatmasız malzeme fotoğrafa en yakın görünür.
-    this.material = new THREE.MeshBasicMaterial({ map, color: map ? 0xffffff : 0xc8a08a, vertexColors: true });
-    this.shadedMaterial = new THREE.MeshLambertMaterial({ map, color: map ? 0xffffff : 0xc8a08a, vertexColors: true });
+    geom.computeBoundingBox();
+    const bb = geom.boundingBox;
+    this.fade = { lo: { value: bb.min.y + 0.004 }, hi: { value: bb.min.y + NECK_FADE_M } };
+    this.material = addNeckFade(new THREE.MeshBasicMaterial({ map, color: map ? 0xffffff : 0xc8a08a, vertexColors: true }), this.fade);
+    // "Şekil": dokusuz kil. Doku açıkken gölge fotoğraftaki ışığa karışıyor, form seçilmiyordu.
+    this.shadedMaterial = addNeckFade(new THREE.MeshStandardMaterial({
+      color: 0xd2b9a8, roughness: 0.78, metalness: 0, vertexColors: true }), this.fade);
     this.flameIndex = toolsJson?.flame_index || null;
 
     this.clear();
@@ -120,13 +155,33 @@ export class Viewer {
     const c = toolsJson?.head_center;
     geom.computeBoundingSphere();
     const center = c ? new THREE.Vector3(c[0], c[1], c[2]) : geom.boundingSphere.center.clone();
+    // Kadraj: tepe ile boynun solan kısmının üstü arası görüntünün HEAD_FILL'ini kaplar; hedef bu aralığın ortası
+    // (biraz yukarı: üst düğme şeridinin altında baş ortada dursun).
+    const yTop = bb.max.y, yBot = bb.min.y + NECK_FADE_M * 0.6;
+    center.y = (yTop + yBot) / 2 + 0.03 * (yTop - yBot);
+    const tan = Math.tan((30 * Math.PI) / 360);
+    this.animator.defaultDistance = ((yTop - yBot) / 2) / tan / HEAD_FILL + (bb.max.z - center.z) * 0.5;
     const tip = toolsJson?.refs?.pronasale;
     this.refs = toolsJson?.refs || {};
     this.controls.target.copy(center);
     this.animator.setTargets(center, tip ? new THREE.Vector3(tip[0], tip[1], tip[2]) : null);
-    this.animator.goTo("front", 0, VIEW_DISTANCE);
+    this.animator.goTo("front", 0);
+    this._placeProfileCam();
     this.controls.update();
     return { vertexCount: n, hasTexture: !!map };
+  }
+
+  // Yan yana alt satır: sağ profil, burun kökü – burun altı ortasına (biraz önüne) odaklı
+  _placeProfileCam() {
+    const r = this.refs || {};
+    let t;
+    if (r.nasion && r.subnasale) {
+      t = new THREE.Vector3(...r.nasion).add(new THREE.Vector3(...r.subnasale)).multiplyScalar(0.5);
+      t.z += 0.01; t.y -= 0.022;   // çene de kadrajda
+    } else t = this.controls.target.clone();
+    this.profileCam.position.copy(t).add(new THREE.Vector3(PROFILE_DIST, 0, 0));
+    this.profileCam.lookAt(t);
+    this.profileCam.updateMatrixWorld();
   }
 
   clear() {
@@ -221,7 +276,7 @@ export class Viewer {
   // "Sergile": model kendi etrafında yavaşça döner; kullanıcı dokununca durur.
   setTurntable(on) {
     // önce başın tamamı kadrajda (ölçüm yakın çekiminden çıkılır); dönüş, geçiş bitince başlar
-    if (on) this.animator.goTo("front", 600, VIEW_DISTANCE * 1.05);
+    if (on) this.animator.goTo("front", 600, this.animator.defaultDistance * 1.05);
     this.controls.autoRotate = on;
   }
 
@@ -252,24 +307,28 @@ export class Viewer {
 
   // Dar (dikey) viewport'ta yatay görüş alanı FOV 30°'nin altına düşmesin:
   // yan yana modda ve telefonda baş kırpılmaz.
-  _setAspect(a) {
+  _setAspect(a, cam = this.camera) {
     const base = 30;
-    this.camera.aspect = a;
-    this.camera.fov = a >= 1 ? base
+    cam.aspect = a;
+    cam.fov = a >= 1 ? base
       : (2 * Math.atan(Math.tan((base * Math.PI) / 360) / a) * 180) / Math.PI;
-    this.camera.updateProjectionMatrix();
+    cam.updateProjectionMatrix();
   }
 
-  _draw(mesh, x, y, w, h) {
+  // viewport (x,y,w,h) çizim alanı; scissor verilirse yalnız o dikdörtgen boyanır (perde)
+  _draw(mesh, x, y, w, h, cam = this.camera, sc = null) {
     this.editedMesh.visible = mesh === this.editedMesh;
     this.baseMesh.visible = mesh === this.baseMesh;
     if (this.measureEdited) this.measureEdited.group.visible = !!this.showMeasure && mesh === this.editedMesh;
     if (this.measureBase) this.measureBase.group.visible = !!this.showMeasure && mesh === this.baseMesh;
+    this.headLight.visible = cam !== this.profileCam;      // kil malzemede ışık çizen kameradan gelsin
+    this.profileLight.visible = cam === this.profileCam;
     this.renderer.setViewport(x, y, w, h);
-    this.renderer.setScissor(x, y, w, h);
+    if (sc) this.renderer.setScissor(sc[0], sc[1], sc[2], sc[3]);
+    else this.renderer.setScissor(x, y, w, h);
     this.renderer.setScissorTest(true);
     this.renderer.clear();
-    this.renderer.render(this.scene, this.camera);
+    this.renderer.render(this.scene, cam);
   }
 
   _loop() {
@@ -289,15 +348,25 @@ export class Viewer {
     }
     if (this.mode === "side") {
       const hw = Math.floor(w / 2);
-      this._setAspect(hw / h);
-      this._draw(this.baseMesh, 0, 0, hw, h);           // sol: öncesi
-      this._draw(this.editedMesh, hw, 0, w - hw, h);    // sağ: sonrası
+      // Yeterince yüksekse 2×2: üst satır serbest görünüm, alt satır sabit profil yakın çekimi
+      this.sideGrid = h >= 520 && hw >= 300;
+      const top = this.sideGrid ? Math.round(h * this.sideSplit()) : h, bot = h - top;
+      this._setAspect(hw / top);
+      this._draw(this.baseMesh, 0, bot, hw, top);            // sol: öncesi
+      this._draw(this.editedMesh, hw, bot, w - hw, top);     // sağ: sonrası
+      if (this.sideGrid) {
+        this._setAspect(hw / bot, this.profileCam);
+        this._draw(this.baseMesh, 0, 0, hw, bot, this.profileCam);
+        this._draw(this.editedMesh, hw, 0, w - hw, bot, this.profileCam);
+      }
     } else {
+      this.sideGrid = false;
       this._setAspect(w / h);
       if (this.mode === "curtain") {
+        // İki taraf aynı kamera ve aynı tam ekran viewport: öncesi yalnız perdenin soluna kırpılır (hizalı)
         const cx = Math.round(w * this.curtain);
-        this._draw(this.editedMesh, 0, 0, w, h);        // tam ekran: sonrası
-        if (cx > 0) this._draw(this.baseMesh, 0, 0, cx, h); // perdenin solu: öncesi
+        this._draw(this.editedMesh, 0, 0, w, h);
+        if (cx > 0) this._draw(this.baseMesh, 0, 0, w, h, this.camera, [0, 0, cx, h]);
       } else {
         this._draw(this.editedMesh, 0, 0, w, h);
       }
@@ -305,6 +374,9 @@ export class Viewer {
     r.setScissorTest(false);
     this.onFrame?.();
   }
+
+  // 2×2 yan yana: üst satırın yükseklik oranı
+  sideSplit() { return 0.56; }
 
   // p: {photoTex, afterTex, K, R, t, width, height, opacity, showAfter} ya da null
   setProof(p) {

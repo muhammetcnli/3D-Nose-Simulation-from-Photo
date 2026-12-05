@@ -31,6 +31,7 @@ export class ViewAnimator {
     // baş merkezine bakarsa burun kadrajın üstüne kayar, çene burun tabanını kapatabilir.
     this.targets = { default: controls.target.clone() };
     this.distances = { bottom: 0.24 };
+    this.defaultDistance = VIEW_DISTANCE;   // model yüklenince başın boyuna göre ayarlanır (Viewer.load)
   }
 
   setTargets(headCenter, noseTip) {
@@ -44,7 +45,7 @@ export class ViewAnimator {
     const toTarget = (opts.target || this.targets[id] || this.targets.default).clone();
     if (opts.distance) d = opts.distance;
     const from = new THREE.Spherical().setFromVector3(this.camera.position.clone().sub(fromTarget));
-    const to = new THREE.Spherical().setFromVector3(viewOffset(id, d ?? this.distances[id] ?? VIEW_DISTANCE));
+    const to = new THREE.Spherical().setFromVector3(viewOffset(id, d ?? this.distances[id] ?? this.defaultDistance));
     let dTheta = to.theta - from.theta;
     if (dTheta > Math.PI) dTheta -= 2 * Math.PI;
     if (dTheta < -Math.PI) dTheta += 2 * Math.PI;
