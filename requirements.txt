@@ -1,7 +1,10 @@
-# Python 3.12 (3.11 de olur). Kurulum:
+# Python 3.10–3.12 (kod iki uçta da denendi; yeni kurulumda 3.12 önerilir). Kurulum:
 #   uv venv --python 3.12 backend\.venv
 #   uv pip install --python backend\.venv torch --index-url https://download.pytorch.org/whl/cu126   # NVIDIA GPU; GPU yoksa --index-url'siz kur
 #   uv pip install --python backend\.venv -r requirements.txt
+# Torch indirmesi kopuyorsa: .whl dosyasını tarayıcıdan indirip (Python sürümüne uygun cpXYZ) dosyadan kur:
+#   uv pip install --python backend\.venv "$env:USERPROFILE\Downloads\torch-<sürüm>+cu126-cp312-cp312-win_amd64.whl"
+# Kurulum ~4.5 GB yer ister; diskte yer yoksa uv "Diskte yeterli yer yok" (os error 112) verir.
 #
 # Model dosyaları repoda yok, assets/flame/ altına elle konur (bkz. docs/roadmap/muhammet.md):
 #   flame2023_Open.pkl, FLAME_masks.pkl, mediapipe_landmark_embedding.npz,
