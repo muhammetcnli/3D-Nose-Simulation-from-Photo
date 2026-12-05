@@ -42,6 +42,16 @@ MAX_SIDE = 1600
 # EXIF yoksa (WhatsApp vb. siler) odak: telefon ana kamerası ~26 mm eşdeğer → f = 26·√(W²+H²)/43.27 ≈ 0.75·max(W, H)
 # (3:4). Eski 1.2·max ≈ 41 mm eşdeğerdi: f %60 fazla → kamera uzakta, perspektif zayıf, burun şekli bozuluyordu.
 DEFAULT_F35_MM = 26.0
+# 35 mm karşılığını (FocalLengthIn35mmFilm) yazmayan kameralar yalnız gerçek odağı (FocalLength, mm) yazar; eşdeğer için
+# sensör boyutu gerekir. Sırayla: EXIF'teki odak düzlemi çözünürlüğü, bilinen model tablosu, küçük sensör varsayımı.
+# Odak yanlışsa fit perspektifi yüz şekliyle telafi eder: Sony DSC-W1 (FEI yüz arşivi, 18.7 mm = ~90 mm eşdeğer) 26 mm
+# varsayılınca yüz burun hizasında ~13 mm geniş, yanaklar ~8 mm öne şişkin çıkıyordu. Odak fit'te veriden de
+# bulunamıyor (önseli gevşetince yerinden oynamıyor; sabit odak taramasında hata minimumu gerçek değerden ±%50 sapıyor).
+CROP_FACTORS = {                  # (üretici, model) küçük harf → 35 mm eşdeğer / gerçek odak
+    ("sony", "dsc-w1"): 38.0 / 7.9,   # kılavuz: f = 7.9–23.7 mm (35 mm'de 38–114 mm)
+}
+SMALL_SENSOR_CROP = 5.6           # bilinmeyen kamera: 1/2.3"–1/1.8" kompakt sensör (çarpan 4.8–6.0) varsayımı
+F35_RANGE_MM = (12.0, 300.0)      # bunun dışındaki eşdeğer odak bozuk EXIF sayılır
 VIEW_YAW = {"front": 0.0, "right45": 45.0, "left45": -45.0, "right90": 90.0, "left90": -90.0}
 # İsteğe bağlı ek görüş: alttan (bazal), burun delikleri ve kanat tabanı görünür. Fit'e girmez; poz fit sonrası
 # landmark'larla bulunur, nose.py burun deliği konturlarını oturtur, doku da bu fotoğraftan burun altını alır.
@@ -90,17 +100,56 @@ MP_MODEL_URLS = {
 _GL2CV = np.diag([1.0, -1.0, -1.0])
 
 
-def exif_f35(img: Image.Image) -> float | None:
-    """EXIF'teki 35 mm eşdeğer odak (FocalLengthIn35mmFilm), yoksa None."""
+def _num(x) -> float | None:
     try:
-        f35 = img.getexif().get_ifd(0x8769).get(41989)
+        x = float(x)
+    except (TypeError, ValueError, ZeroDivisionError):
+        return None
+    return x if np.isfinite(x) and x > 0 else None
+
+
+def exif_focal(img: Image.Image) -> tuple[float | None, str, str]:
+    """EXIF'ten 35 mm eşdeğer odak: (f35 mm ya da None, kaynak, kamera adı).
+
+    kaynak: "f35" (FocalLengthIn35mmFilm), "sensor" (FocalLength + odak düzlemi çözünürlüğü), "model" (FocalLength +
+    CROP_FACTORS), "guess" (FocalLength + SMALL_SENSOR_CROP), "none" (odak yok: EXIF silinmiş ya da eksik)."""
+    try:
+        ex = img.getexif()
+        sub = ex.get_ifd(0x8769)
     except Exception:
-        f35 = None
-    return float(f35) if f35 else None
+        return None, "none", ""
+    camera = " ".join(str(ex.get(t, "")).strip("\x00 ") for t in (271, 272)).strip()
+    ok = lambda f: f is not None and F35_RANGE_MM[0] <= f <= F35_RANGE_MM[1]
+    f35 = _num(sub.get(41989))
+    if ok(f35):
+        return f35, "f35", camera
+    fmm = _num(sub.get(37386))
+    if fmm is None:
+        return None, "none", camera
+    # odak düzlemi: piksel / birim (birim 2 inç, 3 cm, 4 mm); kayıttaki genişlik ExifImageWidth
+    fpx, unit = _num(sub.get(41486)), {2: 25.4, 3: 10.0, 4: 1.0}.get(sub.get(41488, 2))
+    w_rec, w, h = _num(sub.get(40962)), *img.size
+    if fpx and unit and w_rec:
+        # kayıt yatayken dosya dikey kaydedilmiş olabilir: uzun kenarlar eşlenir
+        f_px = fmm * fpx / unit * max(w, h) / max(w_rec, _num(sub.get(40963)) or 0)
+        f35 = f_px * 43.27 / float(np.hypot(w, h))
+        if ok(f35):
+            return f35, "sensor", camera
+    crop = CROP_FACTORS.get((str(ex.get(271, "")).strip("\x00 ").lower(), str(ex.get(272, "")).strip("\x00 ").lower()))
+    if crop and ok(fmm * crop):
+        return fmm * crop, "model", camera
+    if ok(fmm * SMALL_SENSOR_CROP):
+        return fmm * SMALL_SENSOR_CROP, "guess", camera
+    return None, "none", camera
+
+
+def exif_f35(img: Image.Image) -> float | None:
+    """EXIF'ten bulunan 35 mm eşdeğer odak (bkz. exif_focal), yoksa None."""
+    return exif_focal(img)[0]
 
 
 def focal_from_exif(img: Image.Image, w: int, h: int) -> float:
-    """f = f35 · sqrt(W²+H²) / 43.27 (docs 3.2). EXIF yoksa f35 = DEFAULT_F35_MM (telefon ana kamerası,
+    """f = f35 · sqrt(W²+H²) / 43.27 (docs 3.2). EXIF'te odak yoksa f35 = DEFAULT_F35_MM (telefon ana kamerası,
     3:4'te ≈ 0.75 · max(W, H)). w, h: orijinal boyut."""
     return (exif_f35(img) or DEFAULT_F35_MM) * float(np.hypot(w, h)) / 43.27
 
@@ -155,7 +204,9 @@ class ViewData:
     face_frac: float | None = None
     warnings: list = field(default_factory=list)
     source: str = ""
-    focal_exif: bool = True                              # odak EXIF'ten mi (yoksa DEFAULT_F35_MM varsayıldı)
+    focal_exif: bool = True                              # odak EXIF'ten güvenilir biçimde bulundu mu (f35 / sensor / model)
+    focal_src: str = "f35"                               # exif_focal kaynağı: f35, sensor, model, guess, none
+    camera: str = ""                                     # EXIF üretici + model
     nostril_mask: np.ndarray | None = None               # alt: burun delikleri (0 yok, 1 / 2 iki delik), bulunamazsa None
 
     @property
@@ -268,7 +319,14 @@ def _profile_points(prof: np.ndarray, face_skin: np.ndarray, facing_left: bool) 
     # nasion: uç ile alnı birleştiren kirişin en derin noktası (alın eğimi ve kaş çıkıntısından bağımsız)
     forehead = int(max(top, tip - 0.50 * hf))
     nasion = concave(forehead, tip)
-    glabella = arg(np.argmax, forehead, nasion) if nasion is not None else None
+    # glabella: modeldeki tanım (tools.find_refs_template) nasion'un 5–30 mm üstünde en önde nokta. Metrik ölçek yok;
+    # nasion → uç dikey mesafesi (~40 mm) ölçü alınır. Eskiden alın yarısına kadar aranıyordu: baş hafif öne eğikse
+    # alnın tepesi en önde kalıyor, glabella saç çizgisine düşüyordu (arşiv fotoğraflarında profil hatası 2-3 kat).
+    d = tip - nasion if nasion is not None else 0
+    g0 = int(max(top, nasion - 0.75 * d)) if d > 3 else 0
+    glabella = arg(np.argmax, g0, nasion - 0.12 * d + 1) if d > 3 else None
+    if glabella is not None and glabella <= g0 + 1:
+        glabella = None     # pencerenin tepesinde: alın düz ve öne eğik, gerçek bir çıkıntı yok (fit onsuz da oturur)
     # burnun hemen altı hâlâ dudaktan önde olduğu için sıra: uç altındaki çukur → onun altındaki ilk
     # çıkıntı (üst dudak, labrale_sup) → uç ile dudak kirişinin en derin noktası (subnasale)
     dip = arg(np.argmin, tip + 0.02 * hf, tip + 0.15 * hf)
@@ -325,7 +383,8 @@ class Preprocessor:
         K = np.array([[f, 0, W / 2], [0, f, H / 2], [0, 0, 1]], dtype=np.float64)
         vd = ViewData(name=name, image=img, K=K, source=str(path))
         with Image.open(path) as im:
-            vd.focal_exif = exif_f35(im) is not None
+            _, vd.focal_src, vd.camera = exif_focal(im)
+            vd.focal_exif = vd.focal_src in ("f35", "sensor", "model")
         mp_img = self._mp.Image(image_format=self._mp.ImageFormat.SRGB, data=np.ascontiguousarray(img))
 
         # segmentasyon: önce tüm görüntü, sonra baş bölgesi kırpılıp tekrar (model 256x256 çalışır; kırpınca
@@ -442,13 +501,15 @@ class Preprocessor:
         if not vd.lmk_ok and not is90:
             vd.warnings.append(f"{tr} fotoğrafta yüz bulunamadı.")
 
-        # keskinlik: yüz kutusu 300 px genişliğe ölçeklenip Laplacian varyansı
+        # keskinlik: yüz kutusu 300 px genişliğe küçültülüp Laplacian varyansı. Küçük yüz büyütülmez: büyütme kenarları
+        # yumuşatıp varyansı düşürüyordu (640x480 arşiv fotoğraflarında ~210 px yüz, net olduğu halde "bulanık" uyarısı).
         x0, y0 = max(0, int(x0)), max(0, int(y0))
         x1, y1 = min(W, int(x1) + 1), min(H, int(y1) + 1)
         crop = cv2.cvtColor(vd.image[y0:y1, x0:x1], cv2.COLOR_RGB2GRAY)
         if crop.size:
             s = 300.0 / max(1, crop.shape[1])
-            crop = cv2.resize(crop, (300, max(1, round(crop.shape[0] * s))), interpolation=cv2.INTER_AREA)
+            if s < 1:
+                crop = cv2.resize(crop, (300, max(1, round(crop.shape[0] * s))), interpolation=cv2.INTER_AREA)
             vd.sharpness = float(cv2.Laplacian(crop, cv2.CV_64F).var())
             if vd.sharpness < SHARPNESS_MIN:
                 vd.warnings.append(f"{tr} fotoğraf bulanık görünüyor, daha net bir fotoğraf önerilir.")
@@ -484,11 +545,17 @@ class Preprocessor:
         warnings: list[str] = []
         _fix_labels(views, warnings)
         main = {n: v for n, v in views.items() if n not in EXTRA_VIEWS}   # alttan: odak ortak ölçekle, uyarı gereksiz
-        no_exif = [VIEW_TR[n] for n, v in main.items() if not v.focal_exif]
+        where = lambda ns: "Fotoğraflarda" if len(ns) == len(main) else ", ".join(ns) + " fotoğrafında"
+        no_exif = [VIEW_TR[n] for n, v in main.items() if v.focal_src == "none"]
         if no_exif:
-            warnings.append(("Fotoğraflarda" if len(no_exif) == len(main) else ", ".join(no_exif) + " fotoğrafında")
-                            + f" EXIF yok (ör. WhatsApp'tan geçmiş); odak için telefon ana kamerası "
+            warnings.append(where(no_exif) + f" odak bilgisi (EXIF) yok, ör. WhatsApp'tan geçmiş; telefon ana kamerası "
                             f"({DEFAULT_F35_MM:.0f} mm) varsayıldı. En iyi sonuç için orijinal fotoğrafları yükleyin.")
+        guessed = [n for n, v in main.items() if v.focal_src == "guess"]
+        if guessed:
+            v0 = main[guessed[0]]
+            warnings.append(where([VIEW_TR[n] for n in guessed]) + f" kamera ({v0.camera or 'bilinmiyor'}) 35 mm karşılığını "
+                            f"yazmıyor; odak küçük sensörlü kompakt kamera varsayımıyla ~{v0.f * 43.27 / np.hypot(*v0.image.shape[:2]):.0f} mm "
+                            "alındı, yüz genişliği birkaç mm sapabilir.")
         for v in views.values():
             warnings.extend(v.warnings)
         fatal = None
