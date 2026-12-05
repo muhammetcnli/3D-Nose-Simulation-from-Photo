@@ -13,8 +13,6 @@ import numpy as np
 
 from backend.flame import REPO_ROOT, get_flame
 
-MAX_SIDE = 1600   # preprocess ile aynı: uzun kenar 1600 px
-
 
 def _rot_y(deg: float) -> np.ndarray:
     a = np.deg2rad(deg)
@@ -35,24 +33,15 @@ def look_camera(yaw_deg: float, dist: float = 0.5, target=(0.0, 0.0, 0.0)):
     return R, t
 
 
-def focal_from_exif(img, w: int, h: int) -> float:
-    """f = f35 · sqrt(W²+H²) / 43.27 (docs 3.2). EXIF yoksa 1.2 · max(W, H)."""
-    try:
-        f35 = img.getexif().get_ifd(0x8769).get(41989)
-    except Exception:
-        f35 = None
-    if f35:
-        return float(f35) * np.hypot(w, h) / 43.27
-    return 1.2 * max(w, h)
-
-
 def make_mock(person_dir: Path, out_dir: Path) -> Path:
     """Biçim testi için fit.npz: β = 0, front / right45 / left45 sahte kameraları.
 
     Kameralar fotoğraflara gerçekten oturmaz; sadece dosya biçimini ve eksenleri (right45 = +X) sabitler.
     """
-    from PIL import Image, ImageDraw, ImageOps
+    from PIL import Image, ImageDraw
     from scipy.spatial import ConvexHull
+
+    from backend.preprocess import load_image   # aynı EXIF odak ve 1600 px küçültme
 
     fl = get_flame()
     verts = fl.forward().astype(np.float32)
@@ -62,15 +51,8 @@ def make_mock(person_dir: Path, out_dir: Path) -> Path:
     views_dir.mkdir(parents=True, exist_ok=True)
     K_all, R_all, t_all, img_paths, mask_paths = [], [], [], [], []
     for name, yaw in views.items():
-        src = person_dir / f"{name}.jpg"
-        im = Image.open(src)
-        W0, H0 = im.size
-        f = focal_from_exif(im, W0, H0)
-        im = ImageOps.exif_transpose(im).convert("RGB")
-        s = MAX_SIDE / max(im.size)
-        if s < 1:
-            im = im.resize((round(im.width * s), round(im.height * s)), Image.LANCZOS)
-            f *= s
+        arr, f = load_image(person_dir / f"{name}.jpg")
+        im = Image.fromarray(arr)
         W, H = im.size
         K = np.array([[f, 0, W / 2], [0, f, H / 2], [0, 0, 1]], dtype=np.float64)
         R, t = look_camera(yaw)
