@@ -51,18 +51,35 @@ app = FastAPI(title="3D Burun Simülasyonu")
 # --------------------------------------------------------------------------- pipeline
 
 
+# Gerçek pipeline'ın ihtiyaç duyduğu dosyalar. Biri eksikse her iş hata verir: sahte pipeline'a düşülür.
+REQUIRED_ASSETS = {
+    "flame2023_Open.pkl": "FLAME sitesinden (repoda var)",
+    "FLAME_masks.pkl": "FLAME sitesinden (repoda var)",
+    "mediapipe_landmark_embedding.npz": "FLAME sitesinden (repoda var)",
+    "face_landmarker.task": "requirements.txt'deki indirme komutu",
+    "selfie_multiclass_256x256.tflite": "requirements.txt'deki indirme komutu",
+    "nose_refs.json": "python -m backend.tools --refs",
+    "uv.npz": "python -m backend.uv",
+}
+
+
 class _State:
     pipeline = None          # .run(job_dir, images, progress_cb) -> dict
     pipeline_name = ""
+    missing_assets: list = []
+    warm = "idle"            # idle | running | ready | failed | skipped
+    warm_s = None
     photo_warp = None        # .warp(job_dir, view, values) -> np.ndarray (BGR)
 
 
 def _load_pipeline() -> None:
     use_mock = os.environ.get("NOSE_MOCK", "") == "1"
-    flame_pkl = ROOT / "assets" / "flame" / "flame2023_Open.pkl"
-    if not use_mock and not flame_pkl.exists():
-        # Model dosyaları yoksa gerçek pipeline her işte hata verir: sahte pipeline'a düş, açıkça logla.
-        log.warning("FLAME dosyaları yok (%s); sahte pipeline kullanılacak.", flame_pkl.relative_to(ROOT))
+    assets = ROOT / "assets" / "flame"
+    _State.missing_assets = [n for n in REQUIRED_ASSETS if not (assets / n).exists()]
+    if not use_mock and _State.missing_assets:
+        for n in _State.missing_assets:
+            log.warning("Eksik: assets/flame/%s  →  %s", n, REQUIRED_ASSETS[n])
+        log.warning("Model dosyaları eksik; SAHTE pipeline kullanılacak.")
         use_mock = True
     if not use_mock:
         try:
@@ -89,6 +106,54 @@ def _load_pipeline() -> None:
 def _startup() -> None:
     JOBS_DIR.mkdir(parents=True, exist_ok=True)
     _load_pipeline()
+    _schedule_warmup()
+
+
+# --------------------------------------------------------------------------- ısınma
+# İlk iş; MediaPipe, FLAME, UV ve CUDA'yı soğuk yükler, PyTorch çekirdeklerini ilk kez derler.
+# Test üretiminde Kişi 1 ilk iş olacağı için açılışta takım fotoğraflarıyla tam bir iş çalıştırılır.
+# Aynı tek iş parçacıklı kuyrukta çalışır: ısınma sürerken gelen iş sırada bekler (arayüz bunu gösterir).
+WARMUP_KEYS = ("front", "right45", "left45")
+
+
+def _warmup_images() -> dict[str, str] | None:
+    env = os.environ.get("NOSE_WARMUP", "")
+    if env == "0":
+        return None
+    d = Path(env) if env else ROOT / "data" / "test-biz" / "salih"
+    if not d.is_absolute():
+        d = ROOT / d
+    imgs = {}
+    for k in WARMUP_KEYS:
+        hit = next((p for p in sorted(d.glob(f"{k}.*")) if p.suffix.lower() in PHOTO_EXT), None)
+        if hit is None:
+            return None
+        imgs[k] = str(hit)
+    return imgs
+
+
+def _run_warmup(images: dict[str, str]) -> None:
+    _State.warm = "running"
+    t0 = time.perf_counter()
+    try:
+        _State.pipeline.run(str(ROOT / "out" / "warmup"), images, lambda *a, **k: None)
+        _State.warm, _State.warm_s = "ready", time.perf_counter() - t0
+        log.info("Isınma tamam (%.1f sn): ilk iş artık sıcak başlar.", _State.warm_s)
+    except Exception:
+        _State.warm, _State.warm_s = "failed", time.perf_counter() - t0
+        log.warning("Isınma başarısız (sunucu yine çalışır, ilk iş yavaş olabilir):\n%s", traceback.format_exc())
+
+
+def _schedule_warmup() -> None:
+    if _State.pipeline_name.endswith("mock_pipeline"):
+        _State.warm = "skipped"
+        return
+    images = _warmup_images()
+    if images is None:
+        _State.warm = "skipped"
+        log.info("Isınma atlandı (NOSE_WARMUP=0 ya da data/test-biz/salih eksik).")
+        return
+    _executor.submit(_run_warmup, images)
 
 
 # --------------------------------------------------------------------------- işler
@@ -338,7 +403,9 @@ def lan_url(request: Request):
 
 @app.get("/api/health")
 def health():
-    return {"ok": True, "pipeline": _State.pipeline_name, "photo_warp": _State.photo_warp is not None}
+    return {"ok": True, "pipeline": _State.pipeline_name, "mock": _State.pipeline_name.endswith("mock_pipeline"),
+            "photo_warp": _State.photo_warp is not None, "missing_assets": _State.missing_assets,
+            "warm": _State.warm, "warm_s": None if _State.warm_s is None else round(_State.warm_s, 1)}
 
 
 # Derlenmiş ön yüz (npm run build) aynı porttan sunulur. API rotalarından SONRA bağlanmalı.

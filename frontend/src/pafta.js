@@ -82,10 +82,10 @@ export function buildPafta(viewer, toolsJson, values, metricsBefore, metricsAfte
   return c;
 }
 
-export function downloadPafta(canvas, jobId) {
+export function downloadPafta(canvas, jobId, name) {
   canvas.toBlob((blob) => {
     const url = URL.createObjectURL(blob);
-    const a = Object.assign(document.createElement("a"), { href: url, download: `pafta_${jobId}.png` });
+    const a = Object.assign(document.createElement("a"), { href: url, download: name || `pafta_${jobId}.png` });
     document.body.appendChild(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 2000);
   }, "image/png");

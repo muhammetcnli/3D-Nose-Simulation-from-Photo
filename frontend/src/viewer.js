@@ -52,6 +52,15 @@ export class Viewer {
     this.baseMesh = null;
     this.onFrame = null;  // her karede çağrılır (etiket güncellemeleri vb.)
 
+    // Kanıt modu (10.3): fotoğraf arka planı (tam ekran dörtgen) + OpenCV kamerasıyla mesh
+    this.bgScene = new THREE.Scene();
+    this.bgCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+    this.bgMat = new THREE.MeshBasicMaterial({ depthTest: false, depthWrite: false });
+    this.bgScene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), this.bgMat));
+    this.proofCam = new THREE.PerspectiveCamera();
+    this.proofCam.matrixAutoUpdate = false;
+    this.proof = null;
+
     this._resize = this._resize.bind(this);
     new ResizeObserver(this._resize).observe(container);
     this._resize();
@@ -194,7 +203,10 @@ export class Viewer {
     this.baseMesh.material = m;
   }
 
-  setMode(mode) { this.mode = mode; }
+  setMode(mode) {
+    this.mode = mode;
+    this.controls.enabled = mode !== "proof";   // kanıt modunda kamera fotoğrafın kamerasıdır
+  }
   setCurtain(x) { this.curtain = Math.min(1, Math.max(0, x)); }
   goTo(viewId, ms = 400) { this.animator.goTo(viewId, ms); }
 
@@ -248,6 +260,11 @@ export class Viewer {
       r.setScissorTest(false); r.setViewport(0, 0, w, h); r.clear();
       return;
     }
+    if (this.mode === "proof" && this.proof) {
+      this._drawProof();
+      this.onFrame?.();
+      return;
+    }
     if (this.mode === "side") {
       const hw = Math.floor(w / 2);
       this._setAspect(hw / h);
@@ -265,6 +282,74 @@ export class Viewer {
     }
     r.setScissorTest(false);
     this.onFrame?.();
+  }
+
+  // p: {photoTex, afterTex, K, R, t, width, height, opacity, showAfter} ya da null
+  setProof(p) {
+    this.proof = p;
+    if (!p) return;
+    if (this.bgMat.map !== p.photoTex) { this.bgMat.map = p.photoTex; this.bgMat.needsUpdate = true; }
+    const { K, R, t, width: w, height: h } = p;
+    const fx = K[0][0], fy = K[1][1], cx = K[0][2], cy = K[1][2], n = 0.01, f = 10;
+    // OpenCV (x sağ, y aşağı, z ileri) → OpenGL kırpma uzayı
+    this.proofCam.projectionMatrix.set(
+      (2 * fx) / w, 0, 1 - (2 * cx) / w, 0,
+      0, (2 * fy) / h, (2 * cy) / h - 1, 0,
+      0, 0, -(f + n) / (f - n), (-2 * f * n) / (f - n),
+      0, 0, -1, 0);
+    this.proofCam.projectionMatrixInverse.copy(this.proofCam.projectionMatrix).invert();
+    // görüş matrisi V = diag(1,−1,−1)·[R|t]; kamera pozu = V⁻¹
+    const V = new THREE.Matrix4().set(
+      R[0][0], R[0][1], R[0][2], t[0],
+      -R[1][0], -R[1][1], -R[1][2], -t[1],
+      -R[2][0], -R[2][1], -R[2][2], -t[2],
+      0, 0, 0, 1);
+    this.proofCam.matrix.copy(V).invert();
+    this.proofCam.updateMatrixWorld(true);
+    if (!this.proofMat || this.proofMat.map !== this.material.map) {
+      this.proofMat = new THREE.MeshBasicMaterial({
+        map: this.material.map, vertexColors: true, transparent: true, depthWrite: true });
+    }
+  }
+
+  // Fotoğrafın en-boy oranında, ortalanmış viewport (siyah bant yok, arka plan rengi kalır)
+  proofRect() {
+    const { w, h } = this.size, p = this.proof;
+    const s = Math.min(w / p.width, h / p.height);
+    const vw = Math.round(p.width * s), vh = Math.round(p.height * s);
+    return { x: Math.floor((w - vw) / 2), y: Math.floor((h - vh) / 2), w: vw, h: vh };
+  }
+
+  _drawProof() {
+    const r = this.renderer, p = this.proof, { w, h } = this.size;
+    r.setScissorTest(true);
+    r.setViewport(0, 0, w, h); r.setScissor(0, 0, w, h); r.clear();
+    const R = this.proofRect();
+    r.setViewport(R.x, R.y, R.w, R.h); r.setScissor(R.x, R.y, R.w, R.h);
+    const after = p.showAfter && p.afterTex;
+    this.bgMat.map = after ? p.afterTex : p.photoTex;   // iki doku da dolu: yeniden derleme gerekmez
+    r.render(this.bgScene, this.bgCam);
+    if (after) { // perdenin solu: orijinal fotoğraf
+      const cx = R.x + Math.round(R.w * this.curtain);
+      r.setScissor(R.x, R.y, Math.max(0, cx - R.x), R.h);
+      this.bgMat.map = p.photoTex;
+      r.render(this.bgScene, this.bgCam);
+      r.setScissor(R.x, R.y, R.w, R.h);
+    }
+    if (p.opacity > 0) {
+      r.clearDepth();
+      const mesh = after ? this.editedMesh : this.baseMesh;
+      const keep = mesh.material;
+      this.proofMat.opacity = p.opacity;
+      mesh.material = this.proofMat;
+      this.editedMesh.visible = mesh === this.editedMesh;
+      this.baseMesh.visible = mesh === this.baseMesh;
+      if (this.measureEdited) this.measureEdited.group.visible = false;
+      if (this.measureBase) this.measureBase.group.visible = false;
+      r.render(this.scene, this.proofCam);
+      mesh.material = keep;
+    }
+    r.setScissorTest(false);
   }
 
   // Pafta (F17): her standart görünüm için öncesi ve sonrası ayrı görüntü. Senkron çalışır,
