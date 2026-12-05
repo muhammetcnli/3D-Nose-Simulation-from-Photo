@@ -125,7 +125,7 @@ def main(argv=None) -> int:
     print("süreler:", ", ".join(f"{k} {v:.2f}" for k, v in res["timings"].items()), "sn")
     print("hata (px):", rep["reproj_px"], f"| iç göz köşeleri {rep['intercanthal_mm']} mm")
     for f in rep["fallbacks"]:
-        print("yedek:", f["step"], "→", f["used"], "|", f["error"])
+        print("yedek:", f["step"], "→", f["used"], "|", f.get("error", ""))
     print("yazıldı:", out_dir / "model.glb", out_dir / "tools.json", out_dir / "report.json")
     return 0
 

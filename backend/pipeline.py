@@ -12,9 +12,9 @@ job_dir'e yazılanlar:
     fit.npz                                           docs 3.3
     model.glb, tools.json, report.json
 
-Doku: Eren'in `backend.texture.bake(fit_npz_path) -> (S, S, 3) uint8 RGB` fonksiyonu varsa o kullanılır;
-yoksa ya da hata verirse buradaki basit projeksiyon (ön + 45° görüşler, görünürlük testi yok), o da olmazsa
-düz ten rengi.
+Doku, GLB ve tools.json: Eren'in `export.run(job_dir)` çağrısı (fit.npz'den okur; doku hatasında düz tene
+düşer). export.run tamamen çökerse (ör. open3d yok) buradaki basit projeksiyon (ön + 45° görüşler, görünürlük
+testi yok), o da olmazsa düz ten rengi. export.run'ın report.json'u buradaki raporla birleştirilip üzerine yazılır.
 """
 from __future__ import annotations
 
@@ -50,9 +50,8 @@ def _preprocessor():
 
 
 def run(job_dir: str, images: dict[str, str], progress_cb) -> dict:
-    from backend import export, tools
+    from backend import export
     from backend.fit import fit, save_fit
-    from backend.flame import get_flame
     from backend.imio import imwrite
     from backend.preprocess import save_views
 
@@ -81,8 +80,6 @@ def run(job_dir: str, images: dict[str, str], progress_cb) -> dict:
         print(f"[pipeline] {name} yedeğe düştü ({used}): {err}{detail}")
         if msg:
             warn(msg)
-
-    fl = get_flame()
 
     # ---- 1) preprocess
     step("preprocess")
@@ -124,44 +121,34 @@ def run(job_dir: str, images: dict[str, str], progress_cb) -> dict:
         except Exception as e:
             res.vertices = vertices_flame
             fallback("nose", e, "vertices_flame", "Burun ince ayarı yapılamadı; FLAME burnu kullanıldı.")
-    fit_path = save_fit(job_dir / "fit.npz", res, paths, vertices_flame=vertices_flame)
-    verts = res.vertices.astype(np.float32)
+    save_fit(job_dir / "fit.npz", res, paths, vertices_flame=vertices_flame)
 
-    # ---- 4) texture
+    # ---- 4–6) doku + GLB + tools.json: Eren'in export.run(job_dir) tek çağrısı (doku hatasında kendi içinde
+    # düz tene düşer). Tamamen çökerse (ör. open3d yok) burada basit projeksiyonla aynı dosyalar yazılır.
     step("texture")
-    uvd = export.load_uv()
-    tex = None
+    erep: dict = {}
     try:
-        texture = importlib.import_module("backend.texture")
-        tex = texture.bake(fit_path)
+        erep = export.run(job_dir)
+        for f in erep.get("fallbacks", []):
+            fallbacks.append({"step": f, "used": "düz ten rengi"} if isinstance(f, str) else f)
+        for w in erep.get("warnings", []):
+            if w not in warnings and not ("göz köşeleri" in w and any("göz köşeleri" in x for x in warnings)):
+                warn(w)
+        step("tools")
+        step("export")
     except Exception as e:
-        try:
-            tex = simple_texture(verts, fl.faces, uvd, pr.views, res)
-            fallback("texture", e, "basit projeksiyon")
-        except Exception as e2:
-            tex = flat_texture(uvd, pr.views["front"])
-            fallback("texture", e2, "düz ten rengi", "Doku üretilemedi; düz ten rengi kullanıldı.")
-
-    # ---- 5) tools
-    step("tools")
-    refs = tools.load_refs()
-    try:
-        tj = export.tools_json(verts.astype(np.float64), fl.faces, fl.masks, refs, uvd)
-    except Exception as e:
-        tj = export.tools_json(fl.v_template.astype(np.float64), fl.faces, fl.masks, refs, uvd)
-        fallback("tools", e, "şablon baş üzerinde araçlar")
-
-    # ---- 6) export
-    step("export")
-    export.write_glb(job_dir / "model.glb", verts, uvd, tex)
-    (job_dir / "tools.json").write_text(json.dumps(tj, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-    timings["export"] = round(time.perf_counter() - step_t["t"], 3)
+        fallback("texture", e, "basit projeksiyon")
+        _export_simple(job_dir, res, pr.views, step, fallback)
+    timings[step_t["name"]] = round(time.perf_counter() - step_t["t"], 3)
     timings["total"] = round(time.perf_counter() - t_start, 3)
 
     report = {
         "version": 1,
         "timings": timings,
         "fit_timings": {k: round(v, 3) for k, v in res.timings.items()},
+        "export_timings": erep.get("timings", {}),
+        "texture": erep.get("texture"),
+        "vertex_count": erep.get("vertex_count"),
         "warnings": warnings,
         "fallbacks": fallbacks,
         "reproj_px": {n: round(float(e), 2) for n, e in zip(res.view_names, res.reproj_px)},
@@ -176,6 +163,31 @@ def run(job_dir: str, images: dict[str, str], progress_cb) -> dict:
     (job_dir / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     progress_cb("export", 1.0)
     return {"warnings": warnings, "timings": timings}
+
+
+# ------------------------------------------------------------------ yedek dışa aktarma
+def _export_simple(job_dir: Path, res, views: dict, step, fallback) -> None:
+    """export.run çökerse: basit projeksiyon dokusu (open3d gerekmez), GLB ve tools.json."""
+    from backend import export, tools
+    from backend.flame import get_flame
+    fl = get_flame()
+    uvd = export.load_uv()
+    verts = res.vertices.astype(np.float64)
+    try:
+        tex = simple_texture(verts, fl.faces, uvd, views, res)
+    except Exception as e:
+        tex = flat_texture(uvd, views["front"])
+        fallback("texture", e, "düz ten rengi", "Doku üretilemedi; düz ten rengi kullanıldı.")
+    step("tools")
+    refs = tools.load_refs()
+    try:
+        tj = export.tools_json(verts, fl.faces, fl.masks, refs, uvd)
+    except Exception as e:
+        tj = export.tools_json(fl.v_template.astype(np.float64), fl.faces, fl.masks, refs, uvd)
+        fallback("tools", e, "şablon baş üzerinde araçlar")
+    step("export")
+    export.write_glb(job_dir / "model.glb", verts, uvd, tex)
+    (job_dir / "tools.json").write_text(json.dumps(tj, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
 
 
 # ------------------------------------------------------------------ doku yedekleri
