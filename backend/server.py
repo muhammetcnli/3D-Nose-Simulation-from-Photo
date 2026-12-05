@@ -409,5 +409,5 @@ def health():
 
 
 # Derlenmiş ön yüz (npm run build) aynı porttan sunulur. API rotalarından SONRA bağlanmalı.
-if DIST_DIR.exists():
-    app.mount("/", StaticFiles(directory=DIST_DIR, html=True), name="frontend")
+# check_dir=False: dist sunucu açıldıktan sonra derlense de yeniden başlatmadan sunulur.
+app.mount("/", StaticFiles(directory=DIST_DIR, html=True, check_dir=False), name="frontend")

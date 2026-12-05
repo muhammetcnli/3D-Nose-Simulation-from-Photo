@@ -188,6 +188,9 @@ function renderInfo(job, info, totalS) {
   if (totalS != null) {
     badge.textContent = `Model ${fmtSeconds(totalS)}'de hazır`;
     badge.classList.remove("hidden");
+  } else if (job?.elapsed_s) {   // sayfa yenilendi: yükleme anı bilinmiyor, sunucunun ölçtüğü süre
+    badge.textContent = `Sunucuda ${fmtSeconds(job.elapsed_s)}'de üretildi`;
+    badge.classList.remove("hidden");
   } else badge.classList.add("hidden");
 
   const rows = [];
