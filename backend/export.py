@@ -91,7 +91,7 @@ def run(fit_dir: Path, out_dir: Path | None = None) -> dict:
     faces = fit["faces"].astype(np.int64)
     t1 = time.perf_counter()
     try:
-        tex, info = texture.bake(verts, faces, uvd, texture.views_from_fit(fit), debug=False)
+        tex, info = texture.bake_views(verts, faces, uvd, texture.views_from_fit(fit), debug=False)
         report["texture"] = {"seen": round(info["seen"], 4),
                              "coverage": {k: round(c, 4) for k, c in info["coverage"].items()}}
     except Exception as e:                                  # Kisi 1 asla cokmez: duz ten rengi

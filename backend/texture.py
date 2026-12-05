@@ -30,13 +30,19 @@ MASK_ERODE = 15       # px (1600 px'lik goruntude)
 MASK_BLUR = 15        # px
 VIS_TOL = 1e-3        # m: isinin carptigi mesafe texel'e bu kadar yakinsa gorunur
 PRIOR = 1e-3          # gorulmeyen texel'lerde ortalama tene cekme gucu
+PERSON_W = 0.25       # yuz maskesi disinda kalan kisi bolgesi (sac, kulak, boyun) agirligi
+# 90 derece kameralari kulak bolgesinde 1-2 cm kayabilir (Muhammet): buruna yakin tam, uzakta dusuk agirlik
+PROFILE_NEAR, PROFILE_FAR, PROFILE_MIN = 0.015, 0.035, 0.1
 
 
 # ----------------------------------------------------------------------------- yardimcilar
 
-def load_fit(fit_dir: Path) -> dict:
-    """fit.npz + goruntu ve maskeler (RGB, float maske 0..1)."""
-    d = np.load(Path(fit_dir) / "fit.npz", allow_pickle=False)
+def load_fit(fit_path: Path) -> dict:
+    """fit.npz (dosya ya da klasor) + goruntu ve maskeler. Yollar repo kokune goreli."""
+    fit_path = Path(fit_path)
+    if fit_path.is_dir():
+        fit_path = fit_path / "fit.npz"
+    d = np.load(fit_path, allow_pickle=False)
     fit = {k: d[k] for k in d.files}
     root = config.ROOT
 
@@ -45,7 +51,19 @@ def load_fit(fit_dir: Path) -> dict:
         return p if p.is_absolute() else root / p
     fit["images"] = [cv2.cvtColor(imread(resolve(p)), cv2.COLOR_BGR2RGB) for p in fit["image_paths"]]
     fit["masks"] = [imread(resolve(p), cv2.IMREAD_GRAYSCALE) for p in fit["face_masks"]]
+    if "person_masks" in fit:
+        fit["person"] = [imread(resolve(p), cv2.IMREAD_GRAYSCALE) for p in fit["person_masks"]]
     return fit
+
+
+def flame_mask(name: str) -> np.ndarray:
+    import pickle
+    with open(config.FLAME_MASKS, "rb") as fh:
+        return np.asarray(pickle.load(fh, encoding="latin1")[name], np.int64)
+
+
+def nose_vertices() -> np.ndarray:
+    return flame_mask("nose")
 
 
 def vertex_normals(v: np.ndarray, f: np.ndarray) -> np.ndarray:
@@ -85,12 +103,29 @@ def push_pull(img: np.ndarray, known: np.ndarray) -> np.ndarray:
 
 # ----------------------------------------------------------------------------- bake
 
-def bake(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict], debug: bool = True) -> tuple[np.ndarray, dict]:
+def bake(fit_npz_path: str | Path, debug: bool = False) -> np.ndarray:
+    """Pipeline girisi: fit.npz -> (S, S, 3) uint8 RGB doku (S = uv.npz'deki tex_size, varsayilan 2048)."""
+    from backend.export import load_uv
+    fit = load_fit(Path(fit_npz_path))
+    verts, faces = fit["vertices"].astype(np.float64), fit["faces"].astype(np.int64)
+    uvd = load_uv()
+    tex, info = bake_views(verts, faces, uvd, views_from_fit(fit), debug=debug)
+    print(f"[texture] gorulen texel %{100 * info['seen']:.1f}, kapsama "
+          + ", ".join(f"{k} %{100 * c:.0f}" for k, c in info["coverage"].items())
+          + ", sure " + ", ".join(f"{k} {v:.1f}" for k, v in info["time"].items()) + " sn")
+    if debug:
+        write_debug("", verts, faces, uvd, tex, info)
+    return tex
+
+
+def bake_views(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict], debug: bool = True,
+               nose_idx: np.ndarray | None = None) -> tuple[np.ndarray, dict]:
     """Doku uret. verts (5023,3) kisinin mesh'i, faces FLAME ucgenleri (UV ucgen sirasi ile ayni).
 
-    views: [{name, K, R, t, image (H,W,3 RGB uint8), mask (H,W 0..255)}]
+    views: [{name, K, R, t, image (H,W,3 RGB uint8), mask (H,W 0..255), person (istege bagli)}]
     Donus: texture (S,S,3 RGB uint8), info (sureler, goruslere gore kapsama, agirlik haritalari).
     """
+    from scipy.spatial import cKDTree
     t0 = time.perf_counter()
     S = int(uvd["tex_size"])
     fid = uvd["face_id"]
@@ -106,6 +141,18 @@ def bake(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict], deb
 
     scene = o3d.t.geometry.RaycastingScene()
     scene.add_triangles(o3d.core.Tensor(verts.astype(np.float32)), o3d.core.Tensor(faces.astype(np.uint32)))
+    # 90 derece goruslerin agirlik carpani: buruna uzakliga gore 1 -> PROFILE_MIN
+    if any("90" in str(v["name"]) for v in views):
+        nidx = nose_vertices() if nose_idx is None else nose_idx
+        dn = cKDTree(verts[nidx]).query(P, k=1)[0]
+        tt = np.clip((dn - PROFILE_NEAR) / (PROFILE_FAR - PROFILE_NEAR), 0.0, 1.0)
+        profile_w = 1.0 - (1.0 - PROFILE_MIN) * tt * tt * (3 - 2 * tt)
+    # Kisi maskesi kiyafeti de kapsar: boyun bolgesinde kullanilmaz (tisort rengi boyna bulasmasin)
+    person_ok = np.ones(len(P), bool)
+    if any(v.get("person") is not None for v in views):
+        neck = np.zeros(len(verts), bool)
+        neck[flame_mask("neck")] = True
+        person_ok = ~neck[tri].any(1)
     t1 = time.perf_counter()
 
     acc = np.zeros((len(P), 3))
@@ -132,7 +179,12 @@ def bake(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict], deb
         vis = np.zeros(len(P), bool)
         vis[idx] = np.abs(hit - dist[idx]) < VIS_TOL
         m = render.sample_bilinear(soft_mask(v["mask"]), u, y)
+        if v.get("person") is not None:                          # sac / kulak dusuk agirlikla (boyun haric)
+            mp = render.sample_bilinear(soft_mask(v["person"]), u, y)
+            m = np.maximum(m, PERSON_W * mp * person_ok)
         w = np.where(vis, cos ** POW * m, 0.0)
+        if "90" in str(v["name"]):
+            w *= profile_w
         sel = w > 1e-4
         col = render.sample_bilinear(v["image"], u[sel], y[sel])
         acc[sel] += w[sel, None] * col
@@ -145,7 +197,13 @@ def bake(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict], deb
     t2 = time.perf_counter()
 
     seen = wsum > 1e-4
-    mean = (acc[seen].sum(0) / wsum[seen].sum()) if seen.any() else np.array([200.0, 160.0, 140.0])
+    # Gorulmeyen yerlerin dolgu rengi: yalniz yuz (ten) bolgesinin ortalamasi, sac karismasin
+    face = np.zeros(len(verts), bool)
+    face[flame_mask("face")] = True
+    skin = seen & face[tri].all(1)
+    src = skin if skin.sum() > 1000 else seen
+    # medyan: sakal / kas / goz gibi koyu bolgeler ten rengini koyulastirmasin
+    mean = (np.median(acc[src] / wsum[src, None], axis=0)) if src.any() else np.array([200.0, 160.0, 140.0])
     col = (acc + PRIOR * mean) / (wsum + PRIOR)[:, None]      # gorulmeyen -> ortalama ten, yumusak gecis
     tex = np.zeros((S, S, 3), np.float32)
     tex[rr, cc] = col
@@ -157,7 +215,8 @@ def bake(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict], deb
 
 def views_from_fit(fit: dict) -> list[dict]:
     return [{"name": str(n), "K": fit["K"][i], "R": fit["R"][i], "t": fit["t"][i],
-             "image": fit["images"][i], "mask": fit["masks"][i]} for i, n in enumerate(fit["view_names"])]
+             "image": fit["images"][i], "mask": fit["masks"][i],
+             "person": fit["person"][i] if "person" in fit else None} for i, n in enumerate(fit["view_names"])]
 
 
 def write_debug(prefix: str, verts: np.ndarray, faces: np.ndarray, uvd: dict, tex: np.ndarray, info: dict) -> None:
@@ -199,7 +258,7 @@ def selftest() -> bool:
         views.append({"name": name, "K": cam["K"], "R": cam["R"], "t": cam["t"],
                       "image": cv2.cvtColor(img, cv2.COLOR_BGR2RGB), "mask": mask})
     t0 = time.perf_counter()
-    tex, info = bake(v, f, uvd, views)
+    tex, info = bake_views(v, f, uvd, views)
     dt = time.perf_counter() - t0
 
     # Hata: en az bir goruste guclu agirlikla gorulen texel'lerde
@@ -224,14 +283,9 @@ def main() -> None:
         raise SystemExit(0 if selftest() else 1)
     if not a.fit_dir:
         ap.error("fit_dir ya da --selftest")
-    from backend.export import load_uv
     t0 = time.perf_counter()
-    fit = load_fit(Path(a.fit_dir))
-    uvd = load_uv()
-    tex, info = bake(fit["vertices"].astype(np.float64), fit["faces"].astype(np.int64), uvd, views_from_fit(fit))
-    write_debug("", fit["vertices"], fit["faces"], uvd, tex, info)
-    print(f"doku {tex.shape[0]}^2, gorulen texel %{100 * info['seen']:.1f}, kapsama {info['coverage']}")
-    print(f"sure {time.perf_counter() - t0:.1f} sn (bake: {info['time']})")
+    tex = bake(Path(a.fit_dir), debug=True)
+    print(f"doku {tex.shape} {tex.dtype}, toplam {time.perf_counter() - t0:.1f} sn, debug: {config.DEBUG}")
 
 
 if __name__ == "__main__":
