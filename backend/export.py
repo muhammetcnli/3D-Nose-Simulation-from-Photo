@@ -16,6 +16,8 @@ from PIL import Image
 
 from backend import config, tools
 
+VIEW_TR = {"front": "Ön", "right45": "Sağ 45°", "left45": "Sol 45°", "right90": "Sağ 90°", "left90": "Sol 90°"}
+
 
 def load_uv() -> dict:
     d = np.load(config.UV_NPZ, allow_pickle=False)
@@ -95,7 +97,14 @@ def run(fit_dir: Path, out_dir: Path | None = None) -> dict:
     try:
         tex, info = texture.bake_views(verts, faces, uvd, texture.views_from_fit(fit), debug=False)
         report["texture"] = {"seen": round(info["seen"], 4),
-                             "coverage": {k: round(c, 4) for k, c in info["coverage"].items()}}
+                             "coverage": {k: round(c, 4) for k, c in info["coverage"].items()},
+                             "agreement": {k: round(a, 3) for k, a in info["agreement"].items()},
+                             "view_factor": {k: round(f, 3) for k, f in info["view_factor"].items()}}
+        for k, f in info["view_factor"].items():
+            if f < 0.5:
+                report["warnings"].append(
+                    f"{VIEW_TR.get(k, k)} fotoğraf modele iyi oturmadı; yüzün yanlış renk almaması için dokuda "
+                    + ("kullanılmadı." if f == 0 else "az kullanıldı."))
     except Exception as e:                                  # Kisi 1 asla cokmez: duz ten rengi
         S = int(uvd["tex_size"])
         tex = np.empty((S, S, 3), np.uint8)
