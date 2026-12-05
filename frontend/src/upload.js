@@ -5,6 +5,7 @@ export const SLOTS = [
   { id: "left45", title: "Sol 45°", required: true, angle: -45, hint: "Başınızı kendi solunuza yaklaşık 45° çevirin." },
   { id: "right90", title: "Sağ 90° (profil)", required: false, angle: 90, hint: "Başınızı tamamen sağa çevirin." },
   { id: "left90", title: "Sol 90° (profil)", required: false, angle: -90, hint: "Başınızı tamamen sola çevirin." },
+  { id: "alt", title: "Alttan (burun altı)", required: false, basal: true, hint: "Telefonu çenenizin altına indirip yukarı doğru çekin; burun delikleri görünsün." },
   { id: "video", title: "Video (5–10 sn)", required: false, video: true, hint: "Başınızı sağdan sola yavaşça çevirin." },
 ];
 export const SLOT_TITLE = Object.fromEntries(SLOTS.map((s) => [s.id, s.title]));
@@ -25,6 +26,7 @@ export function guessSlot(name) {
   const ninety = has("90", "profil", "profile", "yan", "side") || /(90|profil)/.test(joined);
   if (right && !left) return ninety ? "right90" : "right45";
   if (left && !right) return ninety ? "left90" : "left45";
+  if (has("alt", "alttan", "bottom", "basal", "burunalti")) return "alt";
   if (has("on", "onden", "front", "frontal", "0") || /(front|onden)/.test(joined)) return "front";
   return null;
 }
@@ -51,6 +53,12 @@ function poseIcon(angle) {
     <rect x="25" y="53" width="14" height="8" rx="2" class="cam"/><circle cx="32" cy="57" r="2.2" class="lens"/>
   </svg>`;
 }
+// Yandan bakış: kamera çenenin altında, yukarı (burun altına) bakıyor.
+const basalIcon = `<svg viewBox="0 0 64 64" class="pose" aria-hidden="true">
+  <circle cx="28" cy="24" r="13" class="head"/>
+  <polygon points="41,21 48,29 40,30" class="nose"/>
+  <path d="M41 49 L45 35" class="arrow"/>
+  <g transform="rotate(-25 40 55)"><rect x="33" y="51" width="14" height="8" rx="2" class="cam"/><circle cx="40" cy="55" r="2.2" class="lens"/></g></svg>`;
 const videoIcon = `<svg viewBox="0 0 64 64" class="pose" aria-hidden="true">
   <circle cx="32" cy="28" r="13" class="head"/>
   <path d="M12 28 A20 20 0 0 1 52 28" class="arrow"/><polygon points="52,22 56,30 48,30" class="nose"/>
@@ -76,7 +84,7 @@ export class Uploader {
       <div class="slot-head"><span class="slot-title">${s.title}</span>
         <span class="tag">${s.required ? "Zorunlu" : "İsteğe bağlı"}</span></div>
       <div class="drop" tabindex="0" role="button" aria-label="${s.title} dosyası seç">
-        <div class="drop-empty">${s.video ? videoIcon : poseIcon(s.angle)}
+        <div class="drop-empty">${s.video ? videoIcon : s.basal ? basalIcon : poseIcon(s.angle)}
           <span>Sürükleyip bırakın<br/>ya da tıklayın</span></div>
         <div class="drop-full hidden"><img alt="${s.title} önizleme"/><div class="file-name"></div>
           <button type="button" class="remove" title="Kaldır" aria-label="Kaldır">✕</button></div>

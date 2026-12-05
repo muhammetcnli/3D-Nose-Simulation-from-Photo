@@ -144,6 +144,7 @@ def run(job_dir: str, images: dict[str, str], progress_cb) -> dict:
     timings[step_t["name"]] = round(time.perf_counter() - step_t["t"], 3)
     timings["total"] = round(time.perf_counter() - t_start, 3)
 
+    from backend.preprocess import EXTRA_VIEWS
     oval = [None if res.oval_px is None or not np.isfinite(e) else round(float(e), 2)
             for e in (res.oval_px if res.oval_px is not None else [np.nan] * len(res.view_names))]
     oval_ok = [e for e in oval if e is not None]
@@ -164,7 +165,9 @@ def run(job_dir: str, images: dict[str, str], progress_cb) -> dict:
                    "oval_px": oval[k],
                    # ±90°: kulak arka kenarı farkı (fotoğraf − model, mm), kafa derinliği düzeltmesinden önce / sonra
                    "ear": _jsonable(getattr(res, "ear", {}).get(n))} for k, n in enumerate(res.view_names)],
-        "accuracy": {"reproj_px_mean": round(float(np.mean(res.reproj_px)), 2),
+        # ortalama yalnız fit görüşlerinde (alttan görüşün PnP hatası ayrı: views[].reproj_px)
+        "accuracy": {"reproj_px_mean": round(float(np.mean([e for n, e in zip(res.view_names, res.reproj_px)
+                                                            if n not in EXTRA_VIEWS])), 2),
                      # yanak/çene ovali noktalarının model yüz sınırına ortalama uzaklığı (ön / 45° görüşler)
                      "oval_px_mean": round(float(np.mean(oval_ok)), 2) if oval_ok else None,
                      # burun profil siluetinin fotoğraftan ortalama farkı (±90° görüşler, nasion → subnasale)
@@ -179,6 +182,9 @@ def run(job_dir: str, images: dict[str, str], progress_cb) -> dict:
                                   for n, (a, b) in nres.silhouette_err_mm.items()},
             "landmark_err_px": {n: {"flame": round(a, 2), "nose": round(b, 2)}
                                 for n, (a, b) in nres.landmark_err_px.items()},
+            # alttan görüş: burun deliği konturu ile model delik halkası arası (px, iki yönlü chamfer ortalaması)
+            "nostril_err_px": {n: {"flame": round(a, 2), "nose": round(b, 2)}
+                               for n, (a, b) in getattr(nres, "nostril_err_px", {}).items()},
             "max_delta_mm": round(nres.max_delta_mm, 2),
             "timings": {k: round(v, 3) for k, v in nres.timings.items()},
         },

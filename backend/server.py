@@ -35,10 +35,10 @@ JOBS_DIR = ROOT / "out" / "jobs"
 DIST_DIR = ROOT / "frontend" / "dist"
 
 REQUIRED = ("front", "right45", "left45")
-OPTIONAL = ("right90", "left90", "video")
+OPTIONAL = ("right90", "left90", "alt", "video")
 FIELD_LABELS = {
     "front": "Ön", "right45": "Sağ 45°", "left45": "Sol 45°",
-    "right90": "Sağ 90°", "left90": "Sol 90°", "video": "Video",
+    "right90": "Sağ 90°", "left90": "Sol 90°", "alt": "Alttan", "video": "Video",
 }
 MAX_PHOTO_MB = 60
 MAX_VIDEO_MB = 200
