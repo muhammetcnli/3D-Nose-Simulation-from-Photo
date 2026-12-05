@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="tr">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>3D Burun Simülasyonu</title>
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">3D Burun Simülasyonu</div>
+      <div class="topbar-right">
+        <span id="timer-badge" class="badge hidden"></span>
+        <button id="btn-new" class="ghost hidden" type="button">Yeni model</button>
+      </div>
+    </header>
+
+    <main>
+      <!-- 1. Yükleme -->
+      <section id="screen-upload" class="screen">
+        <div class="upload-wrap">
+          <h1>Fotoğraflarınızı yükleyin</h1>
+          <p class="lead">
+            Telefonla çekilmiş üç fotoğraf yeterli. İyi ve eşit ışık, nötr ifade, alın açık, gözlüksüz;
+            yüz kadrajın büyük bölümünü kaplasın.
+          </p>
+          <div class="slots" id="slots-required"></div>
+          <details class="optional" open>
+            <summary>İsteğe bağlı: profil fotoğrafları ve video</summary>
+            <p class="hint">Profil fotoğrafları burnun doğruluğunu artırır. 5–10 saniyelik, başı sağdan sola yavaşça çeviren bir video modeli her açıdan iyileştirir.</p>
+            <div class="slots" id="slots-optional"></div>
+          </details>
+          <div id="upload-errors" class="msg-box error hidden"></div>
+          <div class="submit-row">
+            <button id="btn-submit" class="primary big" type="button" disabled>3D modeli oluştur</button>
+            <span id="submit-hint" class="hint">Önce üç zorunlu fotoğrafı ekleyin.</span>
+          </div>
+          <p class="privacy">Fotoğraflar yalnızca bu bilgisayarda işlenir, internete gönderilmez ve model oluşturulduktan sonra silinir.</p>
+        </div>
+      </section>
+
+      <!-- 2. İlerleme -->
+      <section id="screen-progress" class="screen hidden">
+        <div class="progress-wrap">
+          <h1>Model oluşturuluyor</h1>
+          <div class="big-timer" id="progress-timer">0,0 sn</div>
+          <div class="progress-bar"><div id="progress-fill"></div></div>
+          <ol class="steps" id="progress-steps"></ol>
+          <div id="progress-warnings" class="msg-box warn hidden"></div>
+          <div id="progress-error" class="msg-box error hidden"></div>
+          <button id="btn-retry" class="primary hidden" type="button">Fotoğraflara geri dön</button>
+        </div>
+      </section>
+
+      <!-- 3. Model ve düzenleme -->
+      <section id="screen-viewer" class="screen hidden">
+        <div class="viewer-layout">
+          <div class="stage">
+            <div class="toolbar">
+              <div class="btn-group" id="view-buttons" aria-label="Standart görünümler"></div>
+              <div class="btn-group" id="light-buttons" aria-label="Işık">
+                <button type="button" data-light="photo" class="active" title="Fotoğraftaki gibi, ışıksız">Fotoğraf</button>
+                <button type="button" data-light="shape" title="Burnun şeklini gölgeyle gösterir">Şekil</button>
+              </div>
+              <div class="btn-group" id="mode-buttons" aria-label="Karşılaştırma">
+                <button type="button" data-mode="single" class="active">Tek görünüm</button>
+                <button type="button" data-mode="side">Yan yana</button>
+                <button type="button" data-mode="curtain">Perde</button>
+              </div>
+            </div>
+            <div id="viewport">
+              <div class="vp-label left hidden" id="label-left">ÖNCESİ</div>
+              <div class="vp-label right hidden" id="label-right">SONRASI</div>
+              <div class="vp-label single hidden" id="label-single"></div>
+              <div class="curtain-handle hidden" id="curtain-handle"><span>⟷</span></div>
+              <div class="vp-hint">Sürükleyerek döndürün · tekerlekle yakınlaştırın</div>
+            </div>
+          </div>
+
+          <aside class="panel">
+            <div class="panel-head">
+              <h2>Burun araçları</h2>
+              <div class="btn-row">
+                <button id="btn-undo" type="button" title="Geri al (Ctrl+Z)" disabled>↶ Geri al</button>
+                <button id="btn-reset" type="button" disabled>Tümünü sıfırla</button>
+              </div>
+            </div>
+            <div id="tool-list"></div>
+
+            <div class="panel-section hidden" id="presets-section">
+              <h3>Hazır şablonlar</h3>
+              <div class="btn-wrap" id="presets"></div>
+            </div>
+
+            <div class="panel-section">
+              <h3>Dışa aktar</h3>
+              <div class="btn-col">
+                <button id="btn-export-glb" type="button">Modeli indir (GLB, dokulu, düzenlenmemiş)</button>
+                <button id="btn-export-json" type="button">Değişiklikleri indir (JSON)</button>
+              </div>
+            </div>
+
+            <div class="panel-section" id="info-section">
+              <h3>Model bilgisi</h3>
+              <div id="model-info"></div>
+              <div id="viewer-warnings" class="msg-box warn hidden"></div>
+            </div>
+          </aside>
+        </div>
+      </section>
+    </main>
+
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

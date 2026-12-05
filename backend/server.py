@@ -1,0 +1,322 @@
+"""HTTP sunucusu (rol C). Sözleşme: docs/ARCHITECTURE.md bölüm 3.6.
+
+Çalıştırma (repo kökünden):
+    uvicorn backend.server:app --host 0.0.0.0 --port 8000
+
+Ortam değişkenleri:
+    NOSE_MOCK=1   gerçek pipeline yerine sahte işi kullan (backend/mock_pipeline.py)
+"""
+from __future__ import annotations
+
+import importlib
+import json
+import logging
+import os
+import re
+import shutil
+import socket
+import tempfile
+import threading
+import time
+import traceback
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+
+log = logging.getLogger("server")
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+
+ROOT = Path(__file__).resolve().parent.parent
+JOBS_DIR = ROOT / "out" / "jobs"
+DIST_DIR = ROOT / "frontend" / "dist"
+
+REQUIRED = ("front", "right45", "left45")
+OPTIONAL = ("right90", "left90", "video")
+FIELD_LABELS = {
+    "front": "Ön", "right45": "Sağ 45°", "left45": "Sol 45°",
+    "right90": "Sağ 90°", "left90": "Sol 90°", "video": "Video",
+}
+MAX_PHOTO_MB = 25
+MAX_VIDEO_MB = 200
+PHOTO_EXT = {".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp"}
+VIDEO_EXT = {".mp4", ".mov", ".m4v", ".webm"}
+NAME_RE = re.compile(r"^[a-z0-9_]{1,40}$")
+
+app = FastAPI(title="3D Burun Simülasyonu")
+
+# --------------------------------------------------------------------------- pipeline
+
+
+class _State:
+    pipeline = None          # .run(job_dir, images, progress_cb) -> dict
+    pipeline_name = ""
+    photo_warp = None        # .warp(job_dir, view, values) -> np.ndarray (BGR)
+
+
+def _load_pipeline() -> None:
+    use_mock = os.environ.get("NOSE_MOCK", "") == "1"
+    if not use_mock:
+        try:
+            mod = importlib.import_module("backend.pipeline")
+            if hasattr(mod, "load_models"):
+                t0 = time.perf_counter()
+                mod.load_models()
+                log.info("Modeller yüklendi (%.1f sn)", time.perf_counter() - t0)
+            _State.pipeline, _State.pipeline_name = mod, "backend.pipeline"
+        except Exception:
+            log.warning("backend.pipeline yüklenemedi, sahte pipeline kullanılacak:\n%s", traceback.format_exc())
+            use_mock = True
+    if use_mock:
+        from backend import mock_pipeline
+        _State.pipeline, _State.pipeline_name = mock_pipeline, "backend.mock_pipeline"
+    try:
+        _State.photo_warp = importlib.import_module("backend.photo_warp")
+    except Exception:
+        _State.photo_warp = None
+    log.info("Pipeline: %s", _State.pipeline_name)
+
+
+@app.on_event("startup")
+def _startup() -> None:
+    JOBS_DIR.mkdir(parents=True, exist_ok=True)
+    _load_pipeline()
+
+
+# --------------------------------------------------------------------------- işler
+
+_executor = ThreadPoolExecutor(max_workers=1)
+_jobs: dict[str, dict] = {}
+_lock = threading.Lock()
+
+
+def _job_public(job: dict) -> dict:
+    elapsed = job["elapsed_s"]
+    if job["status"] == "running" and job["started_at"]:
+        elapsed = time.perf_counter() - job["started_at"]
+    return {
+        "job_id": job["id"],
+        "status": job["status"],
+        "step": job["step"],
+        "progress": round(job["progress"], 3),
+        "elapsed_s": round(elapsed, 2),
+        "timings": {k: round(v, 2) for k, v in job["timings"].items()},
+        "warnings": job["warnings"],
+        "error": job["error"],
+        "pipeline": job["pipeline"],
+    }
+
+
+def _run_job(job_id: str, upload_dir: str, images: dict[str, str]) -> None:
+    job = _jobs[job_id]
+    job_dir = JOBS_DIR / job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+    step_started = {"name": None, "t": 0.0}
+
+    def progress_cb(step: str, progress: float, warning: str | dict | None = None) -> None:
+        now = time.perf_counter()
+        with _lock:
+            if step != step_started["name"]:
+                if step_started["name"] is not None:
+                    job["timings"][step_started["name"]] = now - step_started["t"]
+                step_started.update(name=step, t=now)
+            job["step"] = step
+            job["progress"] = max(0.0, min(1.0, float(progress)))
+            if warning:
+                job["warnings"].append(warning)
+
+    with _lock:
+        job["status"] = "running"
+        job["started_at"] = time.perf_counter()
+    try:
+        result = _State.pipeline.run(str(job_dir), images, progress_cb) or {}
+        for w in result.get("warnings", []) if isinstance(result, dict) else []:
+            if w not in job["warnings"]:
+                job["warnings"].append(w)
+        report = job_dir / "report.json"
+        if report.exists():
+            try:
+                for w in json.loads(report.read_text(encoding="utf-8")).get("warnings", []):
+                    if w not in job["warnings"]:
+                        job["warnings"].append(w)
+            except Exception:
+                pass
+        missing = [n for n in ("model.glb", "tools.json") if not (job_dir / n).exists()]
+        if missing:
+            raise RuntimeError("Pipeline çıktı üretmedi: " + ", ".join(missing))
+        status, error = "done", None
+    except Exception as e:  # kullanıcıya kısa mesaj, loga ayrıntı
+        log.error("İş %s başarısız:\n%s", job_id, traceback.format_exc())
+        status = "failed"
+        error = getattr(e, "user_message", None) or f"Model üretilemedi: {e}"
+    finally:
+        shutil.rmtree(upload_dir, ignore_errors=True)  # yüklenen fotoğraflar diskte kalmaz
+
+    now = time.perf_counter()
+    with _lock:
+        if step_started["name"] is not None:
+            job["timings"][step_started["name"]] = now - step_started["t"]
+        job["elapsed_s"] = now - job["started_at"]
+        job["status"], job["error"] = status, error
+        job["progress"] = 1.0 if status == "done" else job["progress"]
+        job["step"] = "done" if status == "done" else job["step"]
+    log.info("İş %s: %s (%.1f sn)", job_id, status, job["elapsed_s"])
+
+
+def _get_job(job_id: str) -> dict:
+    job = _jobs.get(job_id)
+    if job is None:
+        # sunucu yeniden başlatıldıysa diskteki biten işi yine de sun
+        if NAME_RE.match(job_id) and (JOBS_DIR / job_id / "model.glb").exists():
+            return {"id": job_id, "status": "done"}
+        raise HTTPException(404, "İş bulunamadı.")
+    return job
+
+
+def _job_file(job_id: str, name: str) -> Path:
+    job = _get_job(job_id)
+    if job["status"] != "done":
+        raise HTTPException(409, "Model henüz hazır değil.")
+    path = JOBS_DIR / job_id / name
+    if not path.exists():
+        raise HTTPException(404, f"{name} bulunamadı.")
+    return path
+
+
+# --------------------------------------------------------------------------- uç noktalar
+
+
+@app.post("/api/jobs")
+async def create_job(request: Request):
+    form = await request.form()
+    errors: dict[str, str] = {}
+    files: dict[str, UploadFile] = {}
+    for name in REQUIRED + OPTIONAL:
+        f = form.get(name)
+        if f is None or isinstance(f, str) or not f.filename:
+            if name in REQUIRED:
+                errors[name] = f"{FIELD_LABELS[name]} fotoğrafı eksik."
+            continue
+        ext = Path(f.filename).suffix.lower()
+        allowed = VIDEO_EXT if name == "video" else PHOTO_EXT
+        if ext not in allowed:
+            errors[name] = f"{FIELD_LABELS[name]}: desteklenmeyen dosya türü ({ext or 'uzantısız'})."
+            continue
+        files[name] = f
+    if errors:
+        return JSONResponse({"detail": "Eksik ya da uygunsuz dosya var.", "errors": errors}, status_code=400)
+
+    upload_dir = tempfile.mkdtemp(prefix="nose_upload_")
+    images: dict[str, str] = {}
+    try:
+        for name, f in files.items():
+            limit = (MAX_VIDEO_MB if name == "video" else MAX_PHOTO_MB) * 1024 * 1024
+            dest = Path(upload_dir) / f"{name}{Path(f.filename).suffix.lower()}"
+            size = 0
+            with open(dest, "wb") as out:
+                while chunk := await f.read(1024 * 1024):
+                    size += len(chunk)
+                    if size > limit:
+                        raise ValueError(name)
+                    out.write(chunk)
+            if size == 0:
+                errors[name] = f"{FIELD_LABELS[name]}: dosya boş."
+            images[name] = str(dest)
+    except ValueError as e:
+        name = str(e)
+        limit = MAX_VIDEO_MB if name == "video" else MAX_PHOTO_MB
+        errors[name] = f"{FIELD_LABELS[name]}: dosya {limit} MB sınırını aşıyor."
+    if errors:
+        shutil.rmtree(upload_dir, ignore_errors=True)
+        return JSONResponse({"detail": "Eksik ya da uygunsuz dosya var.", "errors": errors}, status_code=400)
+
+    job_id = uuid.uuid4().hex[:10]
+    with _lock:
+        _jobs[job_id] = {
+            "id": job_id, "status": "queued", "step": "queued", "progress": 0.0,
+            "started_at": None, "elapsed_s": 0.0, "timings": {}, "warnings": [],
+            "error": None, "pipeline": _State.pipeline_name, "created_at": time.time(),
+        }
+    log.info("İş %s kuyrukta (%s)", job_id, ", ".join(sorted(images)))
+    _executor.submit(_run_job, job_id, upload_dir, images)
+    return {"job_id": job_id}
+
+
+@app.get("/api/jobs/{job_id}")
+def job_status(job_id: str):
+    job = _get_job(job_id)
+    if "step" not in job:  # diskten sunulan eski iş
+        return {"job_id": job_id, "status": "done", "step": "done", "progress": 1.0,
+                "elapsed_s": 0, "timings": {}, "warnings": [], "error": None, "pipeline": "disk"}
+    with _lock:
+        return _job_public(job)
+
+
+NO_CACHE = {"Cache-Control": "no-store"}
+
+
+@app.get("/api/jobs/{job_id}/model.glb")
+def job_model(job_id: str):
+    return FileResponse(_job_file(job_id, "model.glb"), media_type="model/gltf-binary",
+                        filename=f"model_{job_id}.glb", headers=NO_CACHE)
+
+
+@app.get("/api/jobs/{job_id}/tools.json")
+def job_tools(job_id: str):
+    return FileResponse(_job_file(job_id, "tools.json"), media_type="application/json", headers=NO_CACHE)
+
+
+@app.get("/api/jobs/{job_id}/report.json")
+def job_report(job_id: str):
+    return FileResponse(_job_file(job_id, "report.json"), media_type="application/json", headers=NO_CACHE)
+
+
+@app.get("/api/jobs/{job_id}/views/{name}.jpg")
+def job_view(job_id: str, name: str):
+    if not NAME_RE.match(name):
+        raise HTTPException(400, "Geçersiz görüş adı.")
+    return FileResponse(_job_file(job_id, f"views/{name}.jpg"), media_type="image/jpeg", headers=NO_CACHE)
+
+
+@app.post("/api/jobs/{job_id}/photo_after")
+async def photo_after(job_id: str, request: Request):
+    _job_file(job_id, "model.glb")
+    if _State.photo_warp is None:
+        raise HTTPException(501, "Fotoğrafta sonrası henüz hazır değil.")
+    body = await request.json()
+    view, values = body.get("view", ""), body.get("values", {})
+    if not NAME_RE.match(view or ""):
+        raise HTTPException(400, "Geçersiz görüş adı.")
+    import cv2  # sadece bu uçta gerekli
+    img = _State.photo_warp.warp(str(JOBS_DIR / job_id), view, values)
+    ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 90])
+    if not ok:
+        raise HTTPException(500, "Görüntü kodlanamadı.")
+    return Response(buf.tobytes(), media_type="image/jpeg", headers=NO_CACHE)
+
+
+@app.get("/api/lan_url")
+def lan_url(request: Request):
+    ip = "127.0.0.1"
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))  # UDP: paket gönderilmez, sadece çıkış arayüzü seçilir
+        ip = s.getsockname()[0]
+        s.close()
+    except OSError:
+        pass
+    port = request.url.port or 8000
+    return {"url": f"http://{ip}:{port}/"}
+
+
+@app.get("/api/health")
+def health():
+    return {"ok": True, "pipeline": _State.pipeline_name, "photo_warp": _State.photo_warp is not None}
+
+
+# Derlenmiş ön yüz (npm run build) aynı porttan sunulur. API rotalarından SONRA bağlanmalı.
+if DIST_DIR.exists():
+    app.mount("/", StaticFiles(directory=DIST_DIR, html=True), name="frontend")
