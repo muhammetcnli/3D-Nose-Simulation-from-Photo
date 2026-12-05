@@ -18,7 +18,10 @@
       <!-- 1. Yükleme -->
       <section id="screen-upload" class="screen">
         <div class="upload-wrap">
-          <h1>Fotoğraflarınızı yükleyin</h1>
+          <div class="upload-head">
+            <h1>Fotoğraflarınızı yükleyin</h1>
+            <button id="btn-phone" class="ghost phone-btn" type="button">📱 Telefondan yükle</button>
+          </div>
           <p class="lead">
             Telefonla çekilmiş üç fotoğraf yeterli. İyi ve eşit ışık, nötr ifade, alın açık, gözlüksüz;
             yüz kadrajın büyük bölümünü kaplasın.
@@ -61,6 +64,10 @@
                 <button type="button" data-light="photo" class="active" title="Fotoğraftaki gibi, ışıksız">Fotoğraf</button>
                 <button type="button" data-light="shape" title="Burnun şeklini gölgeyle gösterir">Şekil</button>
               </div>
+              <div class="btn-group" id="overlay-buttons" aria-label="Katmanlar">
+                <button type="button" id="btn-measure" aria-pressed="false" title="Profilde açı ve uzunluk çizgileri">Ölçüm çizgileri</button>
+                <button type="button" id="btn-heat" aria-pressed="false" title="Öncesi ile sonrası arasındaki fark (mm)">Fark haritası</button>
+              </div>
               <div class="btn-group" id="mode-buttons" aria-label="Karşılaştırma">
                 <button type="button" data-mode="single" class="active">Tek görünüm</button>
                 <button type="button" data-mode="side">Yan yana</button>
@@ -73,6 +80,10 @@
               <div class="vp-label single hidden" id="label-single"></div>
               <div class="curtain-handle hidden" id="curtain-handle"><span>⟷</span></div>
               <div class="vp-hint">Sürükleyerek döndürün · tekerlekle yakınlaştırın</div>
+              <div class="heat-legend hidden" id="heat-legend">
+                <span>Fark</span><div class="heat-bar"></div>
+                <div class="heat-ticks"><span>0</span><span>1</span><span>2</span><span>3</span><span>4+ mm</span></div>
+              </div>
             </div>
           </div>
 
@@ -91,13 +102,29 @@
               <div class="btn-wrap" id="presets"></div>
             </div>
 
+            <div class="panel-section hidden" id="metrics-section">
+              <h3>Klinik ölçümler</h3>
+              <table class="metrics" id="metrics-table"></table>
+              <p class="note">Bilgilendirme amaçlıdır, tıbbi tavsiye değildir. Aralıklar cinsiyete ve etnik kökene göre değişir.</p>
+            </div>
+
             <div class="panel-section">
               <h3>Dışa aktar</h3>
               <div class="btn-col">
                 <button id="btn-export-glb" type="button">Modeli indir (GLB, dokulu, düzenlenmemiş)</button>
                 <button id="btn-export-json" type="button">Değişiklikleri indir (JSON)</button>
+                <div class="btn-row">
+                  <button id="btn-pafta-png" type="button">Pafta indir (PNG)</button>
+                  <button id="btn-pafta-print" type="button">Pafta yazdır / PDF</button>
+                </div>
               </div>
             </div>
+
+            <details class="panel-section" id="verify-section">
+              <summary><h3>Ölçek doğrulaması</h3></summary>
+              <p class="note">Her araç uç değerinde uygulanır; referans noktadaki gerçek hareket modelde ölçülür.</p>
+              <table class="metrics" id="verify-table"></table>
+            </details>
 
             <div class="panel-section" id="info-section">
               <h3>Model bilgisi</h3>
@@ -108,6 +135,16 @@
         </div>
       </section>
     </main>
+
+    <dialog id="phone-dialog" class="phone-dialog">
+      <h2>Telefondan yükle</h2>
+      <p>Telefonun kamerasıyla kodu okutun. Telefon bu bilgisayarla <b>aynı Wi-Fi ağında</b> olmalı.</p>
+      <canvas width="280" height="280"></canvas>
+      <div class="qr-url"></div>
+      <p class="qr-warn msg-box warn hidden">Bilgisayar bir ağa bağlı görünmüyor. Telefonun hotspot'una bağlanıp tekrar deneyin.</p>
+      <p class="hint">Telefondan fotoğraflar gönderildiğinde bu ekran işi kendiliğinden takip eder.</p>
+      <form method="dialog"><button class="primary" type="submit">Kapat</button></form>
+    </dialog>
 
     <script type="module" src="/src/main.js"></script>
   </body>

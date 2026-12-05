@@ -7,8 +7,12 @@ import { VIEWS } from "./views.js";
 import { ToolPanel } from "./tools.js";
 import { History, isZero } from "./history.js";
 import { exportGlb, exportChanges } from "./exporter.js";
-import { fmtSeconds } from "./format.js";
 import { SLOT_TITLE } from "./upload.js";
+import { computeMetrics, metricDefs, inRange } from "./metrics.js";
+import { verifyTools } from "./verify.js";
+import { showPhoneDialog, JobWatcher, isTouchDevice } from "./phone.js";
+import { buildPafta, downloadPafta, printPafta } from "./pafta.js";
+import { fmtNumber, fmtValue, fmtSeconds } from "./format.js";
 
 const $ = (id) => document.getElementById(id);
 const screens = ["screen-upload", "screen-progress", "screen-viewer"];
@@ -31,37 +35,65 @@ const uploader = new Uploader({
 
 async function start(files) {
   const t0 = performance.now(); // jüri süreyi yüklemeden itibaren ölçer
+  watcher.stop();
   $("btn-submit").disabled = true;
-  $("progress-error").classList.add("hidden");
-  $("btn-retry").classList.add("hidden");
-  $("progress-steps").innerHTML = "";
-  $("progress-fill").style.width = "0%";
-  show("screen-progress");
   try {
+    showProgress();
     const { job_id } = await createJob(files);
-    state.jobId = job_id;
-    history.replaceState(null, "", `?job=${job_id}`);
-    const job = await trackJob(job_id, t0, {
-      timerEl: $("progress-timer"), fillEl: $("progress-fill"),
-      stepsEl: $("progress-steps"), warnEl: $("progress-warnings"),
-    });
-    await openModel(job_id, job, t0);
+    await follow(job_id, t0);
   } catch (err) {
     if (err.fields || err.status === 400) {
       show("screen-upload");
       uploader.refresh();
       uploader.showServerErrors(err);
+      startWatcher();
       return;
     }
-    $("progress-error").textContent = err.message;
-    $("progress-error").classList.remove("hidden");
-    $("btn-retry").classList.remove("hidden");
+    showProgressError(err);
   } finally {
     $("btn-submit").disabled = !uploader.canSubmit();
   }
 }
 
-$("btn-retry").addEventListener("click", () => { history.replaceState(null, "", location.pathname); show("screen-upload"); });
+function showProgress() {
+  $("progress-error").classList.add("hidden");
+  $("btn-retry").classList.add("hidden");
+  $("progress-steps").innerHTML = "";
+  $("progress-fill").style.width = "0%";
+  show("screen-progress");
+}
+
+function showProgressError(err) {
+  $("progress-error").textContent = err.message;
+  $("progress-error").classList.remove("hidden");
+  $("btn-retry").classList.remove("hidden");
+}
+
+// İşi takip et ve bitince modeli aç (kendi yüklememiz ya da telefondan gelen iş)
+async function follow(jobId, t0) {
+  state.jobId = jobId;
+  history.replaceState(null, "", `?job=${jobId}`);
+  const job = await trackJob(jobId, t0, {
+    timerEl: $("progress-timer"), fillEl: $("progress-fill"),
+    stepsEl: $("progress-steps"), warnEl: $("progress-warnings"),
+  });
+  await openModel(jobId, job, t0);
+}
+
+// 10.6: bilgisayar ekranı yükleme sayfasındayken telefondan başlatılan işi yakalar
+const watcher = new JobWatcher(async (jobId, ageS) => {
+  $("phone-dialog").close();
+  const t0 = performance.now() - ageS * 1000;
+  showProgress();
+  try { await follow(jobId, t0); } catch (err) { showProgressError(err); }
+});
+function startWatcher() {
+  if (!isTouchDevice()) watcher.start();
+}
+if (isTouchDevice()) $("btn-phone").classList.add("hidden");
+$("btn-phone").addEventListener("click", () => showPhoneDialog($("phone-dialog")));
+
+$("btn-retry").addEventListener("click", () => { history.replaceState(null, "", location.pathname); show("screen-upload"); startWatcher(); });
 $("btn-new").addEventListener("click", () => { location.href = location.pathname; });
 
 // ---------------------------------------------------------------- 2. görüntüleyici
@@ -76,9 +108,12 @@ async function openModel(jobId, job, t0) {
   state.history = new History(Object.fromEntries(tools.tools.map((t) => [t.id, 0])));
   state.panel = new ToolPanel($("tool-list"), viewer, tools, {
     onCommit: (values) => { state.history.push(values); refreshButtons(); },
-    onChange: () => refreshButtons(),
+    onChange: () => { refreshButtons(); refreshMetrics(); },
   });
   buildPresets(tools.presets || []);
+  state.metricsBefore = computeMetrics(viewer.basePositions, tools.ref_vertex);
+  refreshMetrics();
+  renderVerification();
 
   // F18: yüklemeden düzenlenebilir modele süre (ilk kare çizildikten sonra)
   requestAnimationFrame(() => requestAnimationFrame(() => {
@@ -204,10 +239,72 @@ function buildPresets(presets) {
   };
 }
 
+// ---------------------------------------------------------------- klinik ölçümler (10.1) + çizgiler (F15)
+function fmtMetric(v, unit) {
+  if (v == null || Number.isNaN(v)) return "—";
+  return unit === "" ? fmtNumber(v, 2) : `${fmtNumber(v, 1)}${unit === "°" ? "°" : " " + unit}`;
+}
+
+function refreshMetrics() {
+  if (!state.viewer?.editedMesh) return;
+  const after = computeMetrics(state.viewer.positions(), state.toolsJson.ref_vertex);
+  const before = state.metricsBefore || {};
+  state.metricsAfter = after;
+  state.viewer.updateMeasure(after, before);
+  const defs = metricDefs(state.toolsJson).filter((d) => after[d.id] != null);
+  $("metrics-section").classList.toggle("hidden", defs.length === 0);
+  $("metrics-table").innerHTML = defs.map((d) => {
+    const a = after[d.id], b = before[d.id];
+    const changed = Math.abs(a - b) > (d.unit === "" ? 0.005 : 0.05);
+    const st = inRange(a, d.normal);
+    const cls = st == null ? "" : st ? "in" : "out";
+    const range = d.normal ? `<span class="range">Tipik: ${fmtMetric(d.normal[0], d.unit)} – ${fmtMetric(d.normal[1], d.unit)}</span>` : "";
+    return `<tr><td>${d.label}${range}</td><td class="num">` +
+      (changed ? `<span class="before">${fmtMetric(b, d.unit)} →</span> ` : "") +
+      `<span class="${cls}">${fmtMetric(a, d.unit)}</span></td></tr>`;
+  }).join("");
+}
+
+function renderVerification() {
+  const rows = verifyTools(state.viewer.basePositions, state.panel.tools, state.toolsJson);
+  const bad = rows.filter((r) => !r.ok);
+  if (bad.length) console.warn("Ölçek doğrulaması: kaydırıcı ile modeldeki hareket uyuşmuyor", bad);
+  $("verify-table").innerHTML = rows.map((r) => {
+    const m = r.measured == null ? "—" : fmtValue(+r.measured.toFixed(2), r.unit);
+    return `<tr><td>${r.label}<span class="range">${r.note || "en yüksek ağırlık " + fmtNumber(r.maxW, 2)}</span></td>` +
+      `<td class="num">${fmtValue(r.value, r.unit)} → <span class="${r.ok ? "in" : "bad"}">${m} ${r.ok ? "✓" : "✗"}</span></td></tr>`;
+  }).join("");
+  $("verify-section").open = bad.length > 0;   // sorun varsa kendiliğinden açılır
+}
+
+function toggle(btn, on) { btn.setAttribute("aria-pressed", String(on)); }
+$("btn-measure").addEventListener("click", () => {
+  const on = $("btn-measure").getAttribute("aria-pressed") !== "true";
+  toggle($("btn-measure"), on);
+  state.viewer?.setMeasure(on);
+  if (on && state.viewer) state.viewer.focusNose("right90");   // çizgiler profilde anlamlı
+});
+$("btn-heat").addEventListener("click", () => {
+  const on = $("btn-heat").getAttribute("aria-pressed") !== "true";
+  toggle($("btn-heat"), on);
+  state.viewer?.setHeatmap(on);
+  $("heat-legend").classList.toggle("hidden", !on);
+});
+
 // ---------------------------------------------------------------- dışa aktar
 $("btn-export-glb").addEventListener("click", () => state.glb && exportGlb(state.glb, state.jobId));
 $("btn-export-json").addEventListener("click", () =>
-  state.toolsJson && exportChanges(state.toolsJson, state.panel.getValues(), state.jobId));
+  state.toolsJson && exportChanges(state.toolsJson, state.panel.getValues(), state.jobId,
+    { metricsBefore: state.metricsBefore, metricsAfter: state.metricsAfter }));
+
+// ---------------------------------------------------------------- pafta (F17)
+function makePafta() {
+  if (!state.viewer?.editedMesh) return null;
+  return buildPafta(state.viewer, state.toolsJson, state.panel.getValues(),
+    state.metricsBefore, state.metricsAfter, state.jobId);
+}
+$("btn-pafta-png").addEventListener("click", () => { const c = makePafta(); if (c) downloadPafta(c, state.jobId); });
+$("btn-pafta-print").addEventListener("click", () => { const c = makePafta(); if (c) printPafta(c); });
 
 // ---------------------------------------------------------------- klavye
 window.addEventListener("keydown", (e) => {
@@ -220,6 +317,7 @@ window.addEventListener("keydown", (e) => {
 
 // ---------------------------------------------------------------- ?job=<id>: biten işi doğrudan aç
 const params = new URLSearchParams(location.search);
+if (!params.get("job")) startWatcher();
 if (params.get("job")) {
   const id = params.get("job");
   show("screen-progress");

@@ -38,9 +38,11 @@ export class ViewAnimator {
     if (noseTip) this.targets.bottom = noseTip.clone();
   }
 
-  goTo(id, ms = 400, d = null) {
+  // opts.target / opts.distance: standart görünüm yönünde ama farklı odak (ör. ölçüm modunda burna yakın)
+  goTo(id, ms = 400, d = null, opts = {}) {
     const fromTarget = this.controls.target.clone();
-    const toTarget = (this.targets[id] || this.targets.default).clone();
+    const toTarget = (opts.target || this.targets[id] || this.targets.default).clone();
+    if (opts.distance) d = opts.distance;
     const from = new THREE.Spherical().setFromVector3(this.camera.position.clone().sub(fromTarget));
     const to = new THREE.Spherical().setFromVector3(viewOffset(id, d ?? this.distances[id] ?? VIEW_DISTANCE));
     let dTheta = to.theta - from.theta;

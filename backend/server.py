@@ -59,6 +59,11 @@ class _State:
 
 def _load_pipeline() -> None:
     use_mock = os.environ.get("NOSE_MOCK", "") == "1"
+    flame_pkl = ROOT / "assets" / "flame" / "flame2023_Open.pkl"
+    if not use_mock and not flame_pkl.exists():
+        # Model dosyaları yoksa gerçek pipeline her işte hata verir: sahte pipeline'a düş, açıkça logla.
+        log.warning("FLAME dosyaları yok (%s); sahte pipeline kullanılacak.", flame_pkl.relative_to(ROOT))
+        use_mock = True
     if not use_mock:
         try:
             mod = importlib.import_module("backend.pipeline")
@@ -245,6 +250,20 @@ async def create_job(request: Request):
     return {"job_id": job_id}
 
 
+@app.get("/api/jobs/latest")
+def latest_job(since: float = 0.0):
+    """En son oluşturulan iş (telefondan başlatılan işi bilgisayar ekranı bununla yakalar).
+
+    since: istemcinin bildiği son zaman (time.time()); daha yeni iş yoksa job_id null döner.
+    """
+    with _lock:
+        jobs = [j for j in _jobs.values() if j.get("created_at", 0) > since]
+        if not jobs:
+            return {"job_id": None, "server_time": time.time()}
+        j = max(jobs, key=lambda x: x["created_at"])
+        return {"job_id": j["id"], "created_at": j["created_at"], "status": j["status"], "server_time": time.time()}
+
+
 @app.get("/api/jobs/{job_id}")
 def job_status(job_id: str):
     job = _get_job(job_id)
@@ -278,7 +297,12 @@ def job_report(job_id: str):
 def job_view(job_id: str, name: str):
     if not NAME_RE.match(name):
         raise HTTPException(400, "Geçersiz görüş adı.")
-    return FileResponse(_job_file(job_id, f"views/{name}.jpg"), media_type="image/jpeg", headers=NO_CACHE)
+    # sözleşme .jpg diyor; preprocess.save_views şu an .png yazıyor: ikisini de sun
+    job_dir = JOBS_DIR / job_id
+    for ext, mt in ((".jpg", "image/jpeg"), (".png", "image/png")):
+        if (job_dir / "views" / f"{name}{ext}").exists():
+            return FileResponse(_job_file(job_id, f"views/{name}{ext}"), media_type=mt, headers=NO_CACHE)
+    raise HTTPException(404, f"{name} görüşü bulunamadı.")
 
 
 @app.post("/api/jobs/{job_id}/photo_after")

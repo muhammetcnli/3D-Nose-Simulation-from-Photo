@@ -1,7 +1,19 @@
 import * as THREE from "three";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
-import { ViewAnimator, VIEW_DISTANCE } from "./views.js";
+import { ViewAnimator, VIEW_DISTANCE, viewOffset } from "./views.js";
+import { MeasureOverlay } from "./measure.js";
+
+export const HEAT_MAX_MM = 4;
+
+// 0 mm: beyaz (doku olduğu gibi) → sarı → koyu kırmızı (HEAT_MAX_MM ve üstü)
+export function heatColor(t, out, o) {
+  t = Math.min(1, Math.max(0, t));
+  let r, g, b;
+  if (t < 0.4) { const k = t / 0.4; r = 1; g = 1 - 0.15 * k; b = 1 - 0.8 * k; }
+  else { const k = (t - 0.4) / 0.6; r = 1 - 0.2 * k; g = 0.85 - 0.75 * k; b = 0.2 - 0.12 * k; }
+  out[o] = r; out[o + 1] = g; out[o + 2] = b;
+}
 
 const BG = 0xe9edf1;
 
@@ -68,8 +80,8 @@ export class Viewer {
       map.needsUpdate = true;
     }
     // Işık fotoğraflardan dokuya gömülü: aydınlatmasız malzeme fotoğrafa en yakın görünür.
-    this.material = new THREE.MeshBasicMaterial({ map, color: map ? 0xffffff : 0xc8a08a });
-    this.shadedMaterial = new THREE.MeshLambertMaterial({ map, color: map ? 0xffffff : 0xc8a08a });
+    this.material = new THREE.MeshBasicMaterial({ map, color: map ? 0xffffff : 0xc8a08a, vertexColors: true });
+    this.shadedMaterial = new THREE.MeshLambertMaterial({ map, color: map ? 0xffffff : 0xc8a08a, vertexColors: true });
     this.flameIndex = toolsJson?.flame_index || null;
 
     this.clear();
@@ -78,6 +90,15 @@ export class Viewer {
     this.baseMesh = new THREE.Mesh(baseGeom, this.material);
     this.scene.add(this.editedMesh, this.baseMesh);
     this.basePositions = Float32Array.from(geom.attributes.position.array);
+    // vertex rengi: fark haritası kapalıyken beyaz (doku değişmez)
+    for (const g of [geom, baseGeom]) {
+      g.setAttribute("color", new THREE.BufferAttribute(new Float32Array(n * 3).fill(1), 3));
+    }
+    // ölçüm çizgileri: düzenlenmiş ve orijinal için ayrı (yan yana / perde)
+    for (const o of [this.measureEdited, this.measureBase]) if (o) this.scene.remove(o.group);
+    this.measureEdited = new MeasureOverlay(toolsJson?.ref_vertex);
+    this.measureBase = new MeasureOverlay(toolsJson?.ref_vertex);
+    this.scene.add(this.measureEdited.group, this.measureBase.group);
     this._normals(baseGeom);
     this._normals(geom);
     this.setShaded(this.shaded);
@@ -86,6 +107,7 @@ export class Viewer {
     geom.computeBoundingSphere();
     const center = c ? new THREE.Vector3(c[0], c[1], c[2]) : geom.boundingSphere.center.clone();
     const tip = toolsJson?.refs?.pronasale;
+    this.refs = toolsJson?.refs || {};
     this.controls.target.copy(center);
     this.animator.setTargets(center, tip ? new THREE.Vector3(tip[0], tip[1], tip[2]) : null);
     this.animator.goTo("front", 0, VIEW_DISTANCE);
@@ -104,10 +126,38 @@ export class Viewer {
     return this.editedMesh.geometry.attributes.position.array;
   }
 
+  setHeatmap(on) {
+    this.heat = on;
+    this._updateHeat();
+  }
+
+  _updateHeat() {
+    const g = this.editedMesh?.geometry;
+    if (!g) return;
+    const col = g.attributes.color.array, pos = g.attributes.position.array, base = this.basePositions;
+    if (!this.heat) col.fill(1);
+    else {
+      for (let v = 0, n = pos.length / 3; v < n; v++) {
+        const i = v * 3;
+        const d = Math.hypot(pos[i] - base[i], pos[i + 1] - base[i + 1], pos[i + 2] - base[i + 2]) * 1000;
+        heatColor(d / HEAT_MAX_MM, col, i);
+      }
+    }
+    g.attributes.color.needsUpdate = true;
+  }
+
+  setMeasure(on) { this.showMeasure = on; }
+
+  updateMeasure(metricsEdited, metricsBase) {
+    this.measureEdited?.update(this.positions(), metricsEdited);
+    this.measureBase?.update(this.basePositions, metricsBase);
+  }
+
   markDirty() {
     const g = this.editedMesh.geometry;
     g.attributes.position.needsUpdate = true;
     g.computeBoundingSphere();
+    if (this.heat) this._updateHeat();
     if (this.shaded) this._normals(g);
     else this._normalsStale = true;
   }
@@ -148,6 +198,15 @@ export class Viewer {
   setCurtain(x) { this.curtain = Math.min(1, Math.max(0, x)); }
   goTo(viewId, ms = 400) { this.animator.goTo(viewId, ms); }
 
+  // Profilde burna yakın odak: ölçüm çizgileri ve etiketleri kadraja sığar.
+  focusNose(viewId = "right90", ms = 450) {
+    const r = this.refs || {};
+    if (!r.nasion || !r.subnasale) return this.goTo(viewId, ms);
+    const t = new THREE.Vector3(...r.nasion).add(new THREE.Vector3(...r.subnasale)).multiplyScalar(0.5);
+    t.z += 0.008;
+    this.animator.goTo(viewId, ms, null, { target: t, distance: 0.27 });
+  }
+
   _resize() {
     const w = this.container.clientWidth, h = this.container.clientHeight;
     if (!w || !h) return;
@@ -170,6 +229,8 @@ export class Viewer {
   _draw(mesh, x, y, w, h) {
     this.editedMesh.visible = mesh === this.editedMesh;
     this.baseMesh.visible = mesh === this.baseMesh;
+    if (this.measureEdited) this.measureEdited.group.visible = !!this.showMeasure && mesh === this.editedMesh;
+    if (this.measureBase) this.measureBase.group.visible = !!this.showMeasure && mesh === this.baseMesh;
     this.renderer.setViewport(x, y, w, h);
     this.renderer.setScissor(x, y, w, h);
     this.renderer.setScissorTest(true);
@@ -204,6 +265,49 @@ export class Viewer {
     }
     r.setScissorTest(false);
     this.onFrame?.();
+  }
+
+  // Pafta (F17): her standart görünüm için öncesi ve sonrası ayrı görüntü. Senkron çalışır,
+  // animasyon döngüsü araya girmez; kamera ve boyut sonunda geri yüklenir.
+  renderTiles(viewIds, w, h) {
+    w = Math.round(w); h = Math.round(h);
+    const r = this.renderer, cam = this.camera;
+    const saved = {
+      pos: cam.position.clone(), target: this.controls.target.clone(), ratio: r.getPixelRatio(),
+      heat: this.heat, measure: this.showMeasure, anim: this.animator.anim,
+    };
+    this.animator.anim = null;
+    if (saved.heat) this.setHeatmap(false);
+    this.showMeasure = false;
+    r.setPixelRatio(1);
+    r.setSize(w, h, false);
+    this._setAspect(w / h);
+    const out = {};
+    for (const id of viewIds) {
+      const target = this.animator.targets[id] || this.animator.targets.default;
+      const d = this.animator.distances[id] ?? VIEW_DISTANCE;
+      cam.position.copy(target).add(viewOffset(id, d));
+      cam.lookAt(target);
+      cam.updateMatrixWorld();
+      out[id] = {};
+      for (const [key, mesh] of [["before", this.baseMesh], ["after", this.editedMesh]]) {
+        this._draw(mesh, 0, 0, w, h);
+        const c = document.createElement("canvas");
+        c.width = w; c.height = h;
+        c.getContext("2d").drawImage(r.domElement, 0, 0, w, h, 0, 0, w, h);
+        out[id][key] = c;
+      }
+    }
+    r.setScissorTest(false);
+    r.setPixelRatio(saved.ratio);
+    cam.position.copy(saved.pos);
+    this.controls.target.copy(saved.target);
+    cam.lookAt(saved.target);
+    this.showMeasure = saved.measure;
+    if (saved.heat) this.setHeatmap(true);
+    this.animator.anim = saved.anim;
+    this._resize();
+    return out;
   }
 
   // Ekran görüntüsü (pafta vb. için)

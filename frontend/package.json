@@ -10,6 +10,7 @@
     "test": "node src/deform.test.js"
   },
   "dependencies": {
+    "qrcode": "^1.5.4",
     "three": "^0.187.0"
   },
   "devDependencies": {

@@ -24,3 +24,6 @@ data/
 __MACOSX/
 .DS_Store
 Thumbs.db
+
+# Claude masaüstü uygulamasının paylaştığı dosyalar
+Claude outputs/
