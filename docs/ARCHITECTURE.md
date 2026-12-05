@@ -36,9 +36,9 @@ Her adım bir öncekinin çıktısıyla çalışabilir (bölüm 6). Toplam hedef
 
 | Rol | Sahip olduğu dosyalar | Bağımlı olduğu | Başkasına verdiği |
 |---|---|---|---|
-| **A — Geometri** | `flame.py`, `preprocess.py`, `fit.py`, `nose.py`, `pipeline.py`, `cli.py` | — | `FitResult` (3.3) |
-| **B — Doku + Araçlar** | `uv.py` (tek seferlik), `texture.py`, `tools.py`, `export.py` | `FitResult` (ilk saat: mock) | `model.glb`, `tools.json` (3.4, 3.5) |
-| **C — Sunucu + Ön yüz** | `server.py`, `frontend/**` | `model.glb`, `tools.json` (ilk saat: mock) | Kullanıcının gördüğü her şey |
+| **A — Geometri (Muhammet)** | `flame.py`, `preprocess.py`, `fit.py`, `nose.py`, `pipeline.py`, `cli.py` | — | `FitResult` (3.3) |
+| **B — Doku + Araçlar (Eren)** | `uv.py` (tek seferlik), `texture.py`, `tools.py`, `export.py` | `FitResult` (ilk saat: mock) | `model.glb`, `tools.json` (3.4, 3.5) |
+| **C — Sunucu + Ön yüz (Salih)** | `server.py`, `frontend/**` | `model.glb`, `tools.json` (ilk saat: mock) | Kullanıcının gördüğü her şey |
 
 - **A** entegrasyonun sahibidir: `pipeline.py` ve `cli.py`, test kişisinin (`data/test-biz`) her zaman uçtan uca çalışmasından A sorumludur.
 - **B**'nin `tools.py`'si ile **C**'nin `frontend/src/tools.js`'i **aynı matematiği** uygular (bölüm 4). B Python tarafında referans uygulamayı ve testini yazar, C onu birebir JS'e taşır.
@@ -64,8 +64,9 @@ u = fx · x_cam.x / x_cam.z + cx
 v = fy · x_cam.y / x_cam.z + cy     (görüntü y'si aşağı)
 ```
 - Önden çekimde yaklaşık değerler `R ≈ diag(1, -1, -1)`, `t ≈ (0, 0, 0.4…0.6)`.
-- `fx = fy = f` (piksel cinsinden). Başlangıç değeri EXIF'teki 35 mm eşdeğer odaktan gelir:
-  `f = f35 / 36 · max(W, H)`. EXIF yoksa `f = 1.2 · max(W, H)` alınır.
+- `fx = fy = f` (piksel cinsinden). Başlangıç değeri EXIF'teki 35 mm eşdeğer odaktan (`FocalLengthIn35mmFilm`, tag 41989) gelir:
+  `f = f35 · sqrt(W² + H²) / 43.27`. EXIF yoksa `f = 1.2 · max(W, H)` alınır.
+  Test verisinde (iPhone, 3024×4032) `f35 = 26` → `f ≈ 3028 px`. Görüntü küçültülürse `f` de aynı oranla ölçeklenir.
 - `cx, cy` görüntü merkezidir. Ölçek tutarlılığı için iç göz köşeleri (endokantiyon) arası mesafe `report.json`'a yazılır (beklenen aralık 28–38 mm).
 
 ### 3.3 `FitResult` (A → B), dosya: `out/<kisi>/fit.npz`
@@ -83,7 +84,9 @@ v = fy · x_cam.y / x_cam.z + cy     (görüntü y'si aşağı)
 | `face_masks` | (V,) str | Yüz derisi + burun maskesi PNG yolları (0/255), aynı boyutta |
 | `reproj_px` | (V,) float32 | Görüş başına ortalama landmark hatası (piksel) |
 
-Görüş adlandırması şöyledir: `right45` = **kişinin sağ yanağı** kameraya dönük. `fit.py` yaw açısını kendisi tahmin eder. Etiket ters girilmişse tahmine güvenir ve uyarı ekler.
+Görüş adlandırması şartnameye ve `data/test-biz/README.md`'ye uyar: `right45` = kişi başını **kendi sağına** çevirmiş,
+fotoğrafta burun görüntünün **soluna** bakar, kişinin **sol** yanağı görünür. Model uzayında bu kamera **+X** tarafındadır. `left` tersidir.
+`fit.py` yaw açısını kendisi tahmin eder. Etiket ters girilmişse tahmine güvenir ve uyarı ekler.
 
 **Mock:** `python -m backend.cli mock` komutu ortalama FLAME başı (β = 0) ve sentetik 3 kamerayla bir `fit.npz` üretir. B ve C ilk saatten itibaren bununla çalışır.
 
@@ -118,7 +121,10 @@ Görüş adlandırması şöyledir: `right45` = **kişinin sağ yanağı** kamer
     }
     // op = "rotate": "pivot": [..], "axis": [1,0,0]  (değer derece)
     // op = "scale_x": "ref_width_mm": 9.8           (değer = genişlikteki mm değişimi)
-  ]
+  ],
+  "ref_vertex": { "nasion": 1234, ... },  // bölüm 10.1: referansların GLB vertex indeksleri (canlı ölçüm için)
+  "metrics":    [ ... ],                  // bölüm 10.1
+  "presets":    [ ... ]                   // bölüm 10.4
 }
 ```
 
@@ -130,7 +136,10 @@ Görüş adlandırması şöyledir: `right45` = **kişinin sağ yanağı** kamer
 | GET | `/api/jobs/{id}` | `{status: queued\|running\|done\|failed, step, progress: 0–1, elapsed_s, timings: {step: s}, warnings: [str]}` |
 | GET | `/api/jobs/{id}/model.glb` | |
 | GET | `/api/jobs/{id}/tools.json` | |
-| GET | `/api/jobs/{id}/report.json` | süreler, uyarılar, `reproj_px`, `intercanthal_mm`, hangi adımın yedeğe düştüğü |
+| GET | `/api/jobs/{id}/report.json` | süreler, uyarılar, `reproj_px`, `intercanthal_mm`, hangi adımın yedeğe düştüğü, görüş kameraları (10.3) |
+| GET | `/api/jobs/{id}/views/{name}.jpg` | küçültülmüş görüş fotoğrafı (10.3 bindirme için) |
+| POST | `/api/jobs/{id}/photo_after` | `{view, values}` → JPEG (10.2) |
+| GET | `/api/lan_url` | telefon yüklemesi için `http://<LAN-IP>:8000/` (10.6) |
 
 - Modeller (MediaPipe, FLAME) sunucu açılışında **bir kez** yüklenir. İşler tek bir iş parçacığında, sırayla çalışır.
 - Yüklenen dosyalar geçici klasöre yazılır, iş bitince silinir. Loglara dosya adı dışında hiçbir şey yazılmaz.
@@ -143,10 +152,12 @@ Kamera `head_center`'a bakar, uzaklık `d = 0.45 m`, FOV 30°.
 | Ad | Kamera konumu (head_center'a göre) |
 |---|---|
 | `front` | `(0, 0, d)` |
-| `right45` | `(−d·sin45, 0, d·cos45)` (kişinin sağı = −X) |
-| `left45` | `(+d·sin45, 0, d·cos45)` |
-| `right90` | `(−d, 0, 0)` |
-| `left90` | `(+d, 0, 0)` |
+| `right45` | `(+d·sin45, 0, d·cos45)` (baş sağa dönük = kamera kişinin solunda, +X) |
+| `left45` | `(−d·sin45, 0, d·cos45)` |
+| `right90` | `(+d, 0, 0)` |
+| `left90` | `(−d, 0, 0)` |
+
+Bu adlar fotoğraf görüşleriyle aynı anlama gelir: görüntüleyicideki `right90` görünümü, `right90.jpg` fotoğrafıyla aynı taraftan bakar.
 | `bottom` | `(0, −d·sin55, d·cos55)` (yukarı bakar, burun deliklerini gösterir) |
 
 ---
@@ -279,17 +290,18 @@ Bu yüzden sıra önemli değildir. Başka araç aktif değilken ağırlığı 1
 
 | Saat | Kilometre taşı | "Bitti" kontrolü |
 |---|---|---|
-| **15:30–16:30** | **M0: sözleşmeler ve mock'lar.** A: `flame.py` + `cli mock`. B: assets, UV kararı, `nose_refs.json`. C: Vite + FastAPI iskeleti, mock GLB'yi gösterme | Rastgele β ile `.obj` (burun kırmızı). Tarayıcıda mock baş dönüyor |
-| **16:30–20:00** | **M1: modüller tek başına.** A: preprocess + fit. B: texture v1 + tools + export (mock fit ile). C: yükleme, ilerleme, 6 görünüm, 6 slider (mock tools.json ile) | A: mesh fotoğrafların üstüne projekte. B: mock üzerinde dokulu GLB ve tools testi geçiyor. C: slider'lar mock başı deforme ediyor |
+| **16:00–17:00** | **M0: sözleşmeler ve mock'lar.** A: `flame.py` + `cli mock`. B: assets, UV kararı, `nose_refs.json`. C: Vite + FastAPI iskeleti, mock GLB'yi gösterme | Rastgele β ile `.obj` (burun kırmızı). Tarayıcıda mock baş dönüyor |
+| **17:00–20:00** | **M1: modüller tek başına.** A: preprocess + fit. B: texture v1 + tools + export (mock fit ile). C: yükleme, ilerleme, 6 görünüm, 6 slider (mock tools.json ile) | A: mesh fotoğrafların üstüne projekte. B: mock üzerinde dokulu GLB ve tools testi geçiyor. C: slider'lar mock başı deforme ediyor |
 | **20:00–21:00** | **M2: ilk uçtan uca entegrasyon** (`data/test-biz`) → etiket `v0.1` | Yüklemeden düzenlenebilir modele tarayıcıda, süre logu ile |
-| **21:00–00:30** | **M3:** `nose.py`, karşılaştırma (yan yana + perde), geri al, dışa aktar, uyarılar → etiket `v0.2` | Zorunlu F1–F12 listesi tek tek işaretlenir |
+| **21:00–00:30** | **M3:** `nose.py`, karşılaştırma (yan yana + perde), geri al, dışa aktar, uyarılar, klinik ölçüm paneli, şablonlar, fark haritası → etiket `v0.2` | Zorunlu F1–F12 listesi tek tek işaretlenir |
 | 00:30–08:00 | Uyku | |
-| **08:00–10:30** | Kalite: Laplacian blending, 4096 doku, araç bölgelerinin ince ayarı. Bonuslar yalnızca her şey yeşilse | Öncesi / sonrası görselleri `out/debug/` |
+| **08:00–10:30** | **M4: farklılaştırıcılar** (bölüm 10): fotoğrafta sonrası, bindirme, telefonla yükleme, pafta, Laplacian blending, video kareleri | Her özellik üç kişinin verisiyle denenir |
 | **10:30** | **Özellik dondurma.** Bundan sonra sadece hata düzeltmesi | |
 | 10:30–12:00 | README: kurulum, donanım, model ve lisans tablosu, mimari. Temiz makinede kurulum denemesi → `v1.0` | |
 | **12:30** | Kod donar | |
 
-Kesin kapsam dışı (zaman kalırsa sırayla): LYHM burun PCA, video kareleri, ölçüm çizgileri (F15), fark haritası (F16), pafta (F17).
+İş üçe bölündüğü için bonusların çoğu kapsama alındı (bölüm 10). Kapsam dışı: LYHM burun PCA.
+Kural: bir farklılaştırıcı yarım kalırsa arayüzden gizlenir, demoda yarım özellik gösterilmez.
 
 ---
 
@@ -313,7 +325,53 @@ Kesin kapsam dışı (zaman kalırsa sırayla): LYHM burun PCA, video kareleri, 
 
 ## 9. Ekip çalışma kuralları
 
-- `python -m backend.cli data/test-biz` komutu `main`'de **her zaman** çalışır. Push etmeden önce herkes bunu çalıştırır.
+- `python -m backend.cli data/test-biz/<kisi>` komutu üç kişi (`eren`, `muhammet`, `salih`) için `main`'de **her zaman** çalışır. Push etmeden önce herkes en az birini çalıştırır.
+- Kişiye özel yol haritaları: `docs/roadmap/muhammet.md`, `docs/roadmap/eren.md`, `docs/roadmap/salih.md`.
 - Her modül `out/debug/<modül>_*.png` üretir. M0, M1 ve M2'de debug görselleri ekipçe birlikte kontrol edilir.
 - Sözleşme (bölüm 3–4) değişikliği gerekirse önce bu dosya güncellenir, sonra kod.
 - `out/` ve `assets/` klasörlerini `git add` etmeyin.
+
+---
+
+## 10. Farklılaştırıcılar: ortak sözleşmeler
+
+Ayrıntılı görev dağılımı `docs/roadmap/` altındaki kişisel dosyalardadır. Burada sadece birden fazla kişiyi ilgilendiren kısımlar var.
+
+### 10.1 Canlı klinik ölçüm paneli (Eren tanımlar, Salih gösterir)
+- Ek referanslar: `glabella`, `columella`, `labrale_sup` (üst dudağın en ön noktası), `alar_crease_l`, `alar_crease_r`.
+- `tools.json → ref_vertex` her referansın GLB vertex indeksini verir. Ön yüz ölçümleri **deforme edilmiş** konumlardan anlık hesaplar.
+- Profil açıları YZ düzleminde (x yok sayılarak) hesaplanır.
+
+| id | Tanım | Tipik aralık |
+|---|---|---|
+| `nasofrontal_deg` | nasion'da (glabella − nasion) ile (pronasale − nasion) arasındaki açı | 115–135° |
+| `nasolabial_deg` | subnasale'de (columella − subnasale) ile (labrale_sup − subnasale) arasındaki açı | 90–110° |
+| `goode_ratio` | (pronasale.z − alar_crease ortalaması.z) / ‖pronasale − nasion‖ | 0.55–0.60 |
+| `nasal_length_mm` | ‖pronasale − nasion‖ | — |
+| `tip_projection_mm` | pronasale.z − alar_crease ortalaması.z | — |
+| `alar_width_mm` | ‖alar_l − alar_r‖ | — |
+| `alar_intercanthal_ratio` | alar_width / ‖en_l − en_r‖ | ≈ 1.0 |
+
+- `tools.json → metrics`: `[{id, label, unit, normal: [min, max]}]`.
+- Python referansı `tools.py → compute_metrics()`, JS karşılığı `frontend/src/metrics.js`. Aynı mesh için ikisi 0.1 birim içinde aynı sonucu verir.
+- Arayüzde not: "Bilgilendirme amaçlıdır, tıbbi tavsiye değildir. Aralıklar cinsiyete ve etnik kökene göre değişir."
+
+### 10.2 Fotoğrafta sonrası (Muhammet hesaplar, Salih gösterir)
+- `POST /api/jobs/{id}/photo_after`, gövde `{"view": "right90", "values": {"tip_rotation": 8, ...}}`, yanıt JPEG (uzun kenar 1600 px). Hedef süre < 300 ms.
+- `backend/photo_warp.py → warp(job, view, values) -> np.ndarray`. Yer değiştirmeler `tools.py → apply_tools()` (Eren'in Python referansı) ile hesaplanır, görüntü dışında ayrı bir araç matematiği yazılmaz.
+
+### 10.3 Fotoğraf üstü bindirme / kişiye özgülük kanıtı (Muhammet verir, Salih gösterir)
+- `report.json → views: [{name, width, height, K, R, t, reproj_px}]` (fotoğrafın küçültülmüş boyutuna göre).
+- `report.json → accuracy: {reproj_px_mean, silhouette_err_mm, intercanthal_mm}`.
+- Ön yüz bu kamerayla mesh'i fotoğrafın üstüne çizer (dönüşüm formülü Salih'in yol haritasında).
+
+### 10.4 Hazır şablonlar (Eren tanımlar, Salih gösterir)
+- `tools.json → presets: [{id, label, values: {tool_id: value}}]`. Örnek: "Düz sırt", "Kalkık uç", "İnce uç", "Doğal küçültme".
+
+### 10.5 Fark haritası, ölçüm çizgileri, pafta, süre göstergesi (Salih)
+- Sadece ön yüz. `tools.json` ve `report.json` dışında yeni veri gerekmez.
+
+### 10.6 Telefonla canlı yükleme (Salih)
+- Sunucu `0.0.0.0:8000`'de hem API'yi hem derlenmiş ön yüzü (`frontend/dist`) sunar.
+- `GET /api/lan_url` bilgisayarın yerel ağ adresini döner. Ön yüz bunu QR kod olarak gösterir.
+- Telefon aynı Wi-Fi'da (ya da bilgisayarın açtığı hotspot'ta) olmalıdır.
