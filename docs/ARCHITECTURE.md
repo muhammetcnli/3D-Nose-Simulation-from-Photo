@@ -1,0 +1,319 @@
+# Mimari: Fotoğraftan 3D Burun Simülasyonu
+
+Bu belge 3 kişinin **birbirini beklemeden paralel çalışabilmesi** için yazıldı. Temel fikir:
+modüller arasındaki **sözleşmeler** (dosya biçimleri, koordinat sistemi, API) baştan sabitlenir,
+her kişi ilk saatte karşı tarafın çıktısının **sahte (mock) bir sürümüyle** çalışmaya başlar.
+
+> Sözleşme değişikliği (bölüm 3) sadece üç kişinin onayıyla yapılır. Geri kalan her şey sahibinin kararıdır.
+
+---
+
+## 1. Genel akış
+
+```
+ Tarayıcı (Vite + Three.js)                         Arka uç (FastAPI, tek süreç)
+ ─────────────────────────                          ────────────────────────────
+ [Yükleme: ön / sağ45 / sol45 (+90, video)]
+        │  POST /api/jobs (multipart)  ───────────▶ pipeline.run(job)  (arka plan iş parçacığı)
+        │                                              1 preprocess   HEIC→RGB, EXIF, odak, MediaPipe 478,
+        │  GET /api/jobs/{id}  (her 500 ms) ◀─────────                 segmentasyon, kalite uyarıları
+        │  {step, progress, elapsed, warnings}         2 fit          FLAME çok görüşlü oturtma (β, ψ, f, R_i, t_i)
+        │                                              3 nose         burun ince ayarı (offset + Laplacian)
+        │                                              4 texture      UV bake (fotoğraflardan)
+        │                                              5 tools        6 aracın vertex ağırlıkları + referans noktalar
+        │                                              6 export       model.glb + tools.json + report.json
+        │  GET model.glb, tools.json  ◀───────────────
+        ▼
+ [Görüntüleyici: 6 araç, 6 görünüm, karşılaştırma, geri al, dışa aktar]
+   Deformasyon TAMAMEN tarayıcıda, gerçek zamanlı (5023 vertex, ihmal edilebilir maliyet).
+```
+
+Her adım bir öncekinin çıktısıyla çalışabilir (bölüm 6). Toplam hedef: < 60 sn.
+
+---
+
+## 2. Roller (öneri)
+
+| Rol | Sahip olduğu dosyalar | Bağımlı olduğu | Başkasına verdiği |
+|---|---|---|---|
+| **A — Geometri** | `flame.py`, `preprocess.py`, `fit.py`, `nose.py`, `pipeline.py`, `cli.py` | — | `FitResult` (3.3) |
+| **B — Doku + Araçlar** | `uv.py` (tek seferlik), `texture.py`, `tools.py`, `export.py` | `FitResult` (ilk saat: mock) | `model.glb`, `tools.json` (3.4, 3.5) |
+| **C — Sunucu + Ön yüz** | `server.py`, `frontend/**` | `model.glb`, `tools.json` (ilk saat: mock) | Kullanıcının gördüğü her şey |
+
+- **A** entegrasyonun sahibidir: `pipeline.py` ve `cli.py`, test kişisinin (`data/test-biz`) her zaman uçtan uca çalışmasından A sorumludur.
+- **B**'nin `tools.py`'si ile **C**'nin `frontend/src/tools.js`'i **aynı matematiği** uygular (bölüm 4). B Python tarafında referans uygulamayı ve testini yazar, C onu birebir JS'e taşır.
+- Dosya sahipliği net olduğu için merge çakışması neredeyse olmaz. Herkes kendi dalında çalışır, `main`'e sık merge eder.
+
+---
+
+## 3. Sözleşmeler
+
+### 3.1 Koordinat sistemi ve birimler
+
+- **Model uzayı = FLAME kanonik uzayı.** Birim **metre**. `+Y` yukarı, `+Z` ileri (yüzün baktığı yön),
+  `+X` kişinin **solu** (önden bakana göre sağ). Orta hat `x = 0`.
+- Global baş pozu **kameralara** yazılır, mesh hep kanonik kalır. Yani her görüş için `R_i, t_i` bulunur, vertex'ler döndürülmez.
+- glTF de `+Y` yukarı ve sağ el kuralı kullanır, GLB'ye eksen dönüşümü yapılmadan yazılır.
+- Araç değerleri arayüzde **mm** ve **derece**, iç hesaplarda metre ve radyan.
+
+### 3.2 Kamera modeli (OpenCV)
+
+```
+x_cam = R · X + t           (X: model uzayında nokta, metre)
+u = fx · x_cam.x / x_cam.z + cx
+v = fy · x_cam.y / x_cam.z + cy     (görüntü y'si aşağı)
+```
+- Önden çekimde yaklaşık değerler `R ≈ diag(1, -1, -1)`, `t ≈ (0, 0, 0.4…0.6)`.
+- `fx = fy = f` (piksel cinsinden). Başlangıç değeri EXIF'teki 35 mm eşdeğer odaktan gelir:
+  `f = f35 / 36 · max(W, H)`. EXIF yoksa `f = 1.2 · max(W, H)` alınır.
+- `cx, cy` görüntü merkezidir. Ölçek tutarlılığı için iç göz köşeleri (endokantiyon) arası mesafe `report.json`'a yazılır (beklenen aralık 28–38 mm).
+
+### 3.3 `FitResult` (A → B), dosya: `out/<kisi>/fit.npz`
+
+| Anahtar | Şekil / tip | Açıklama |
+|---|---|---|
+| `vertices` | (5023, 3) float32 | Burun ince ayarı **dahil** son mesh, kanonik uzay, metre |
+| `vertices_flame` | (5023, 3) float32 | Burun ince ayarı **öncesi** FLAME fit (yedek ve karşılaştırma için) |
+| `faces` | (9976, 3) int32 | FLAME üçgenleri |
+| `view_names` | (V,) str | `front`, `right45`, `left45`, `right90`, `left90`, `video_000`… |
+| `K` | (V, 3, 3) float32 | İç parametreler |
+| `R` | (V, 3, 3) float32 | Model → kamera dönüşümü |
+| `t` | (V, 3) float32 | Model → kamera ötelemesi |
+| `image_paths` | (V,) str | EXIF'e göre döndürülmüş RGB görüntüler (`out/<kisi>/views/<ad>.png`) |
+| `face_masks` | (V,) str | Yüz derisi + burun maskesi PNG yolları (0/255), aynı boyutta |
+| `reproj_px` | (V,) float32 | Görüş başına ortalama landmark hatası (piksel) |
+
+Görüş adlandırması şöyledir: `right45` = **kişinin sağ yanağı** kameraya dönük. `fit.py` yaw açısını kendisi tahmin eder. Etiket ters girilmişse tahmine güvenir ve uyarı ekler.
+
+**Mock:** `python -m backend.cli mock` komutu ortalama FLAME başı (β = 0) ve sentetik 3 kamerayla bir `fit.npz` üretir. B ve C ilk saatten itibaren bununla çalışır.
+
+### 3.4 `model.glb` (B → C)
+
+- trimesh ile yazılır, `process=False` kullanılır. Tek mesh, tek malzeme, gömülü `baseColorTexture` (PNG, sRGB) vardır.
+- Vertex'ler UV dikişlerinde **bölünmüştür**: `Ng ≥ 5023`. Bölünmüş vertex'lerin FLAME indeksi `tools.json` içindeki `flame_index` dizisinde tutulur.
+  Topoloji herkes için aynı olduğundan `Ng` ve `flame_index` **kişiden kişiye değişmez**.
+- Doku boyutu varsayılan olarak 2048² olur. Süre bütçesi izin verirse 4096² yapılır (`config` sabiti).
+- Malzeme olarak C her zaman `MeshBasicMaterial({ map })` kullanır, `map.colorSpace = SRGBColorSpace` ve `anisotropy = renderer.capabilities.getMaxAnisotropy()` ayarlanır.
+
+### 3.5 `tools.json` (B → C)
+
+```jsonc
+{
+  "version": 1,
+  "vertex_count": 5310,                // Ng, GLB'deki vertex sayısıyla aynı olmalı
+  "flame_index": [ ... ],              // Ng uzunluğunda
+  "head_center": [0.0, 0.02, 0.03],    // kamera hedefi (metre)
+  "refs": {                            // metre, kanonik uzay
+    "nasion": [..], "rhinion": [..], "pronasale": [..], "subnasale": [..],
+    "dome_l": [..], "dome_r": [..], "alar_l": [..], "alar_r": [..],
+    "dorsum_l": [..], "dorsum_r": [..], "en_l": [..], "en_r": [..]
+  },
+  "tools": [
+    {
+      "id": "dorsal_hump", "label": "Sırt kemeri", "unit": "mm",
+      "min": -4, "max": 2, "step": 0.1, "default": 0,
+      "op": "translate", "axis": [0, 0, 1],
+      "view": "right90",
+      "idx": [ ... ], "w": [ ... ]       // seyrek ağırlıklar: GLB vertex indeksleri ve 0–1 ağırlıklar
+    }
+    // op = "rotate": "pivot": [..], "axis": [1,0,0]  (değer derece)
+    // op = "scale_x": "ref_width_mm": 9.8           (değer = genişlikteki mm değişimi)
+  ]
+}
+```
+
+### 3.6 HTTP API (C)
+
+| Yöntem | Yol | Açıklama |
+|---|---|---|
+| POST | `/api/jobs` | multipart alanları: `front`, `right45`, `left45` zorunlu; `right90`, `left90`, `video` isteğe bağlı. Yanıt `{job_id}` |
+| GET | `/api/jobs/{id}` | `{status: queued\|running\|done\|failed, step, progress: 0–1, elapsed_s, timings: {step: s}, warnings: [str]}` |
+| GET | `/api/jobs/{id}/model.glb` | |
+| GET | `/api/jobs/{id}/tools.json` | |
+| GET | `/api/jobs/{id}/report.json` | süreler, uyarılar, `reproj_px`, `intercanthal_mm`, hangi adımın yedeğe düştüğü |
+
+- Modeller (MediaPipe, FLAME) sunucu açılışında **bir kez** yüklenir. İşler tek bir iş parçacığında, sırayla çalışır.
+- Yüklenen dosyalar geçici klasöre yazılır, iş bitince silinir. Loglara dosya adı dışında hiçbir şey yazılmaz.
+- Vite geliştirme sunucusu `/api` isteklerini `localhost:8000`'e proxy'ler.
+
+### 3.7 Standart görünümler (C, ve B'nin debug görselleri)
+
+Kamera `head_center`'a bakar, uzaklık `d = 0.45 m`, FOV 30°.
+
+| Ad | Kamera konumu (head_center'a göre) |
+|---|---|
+| `front` | `(0, 0, d)` |
+| `right45` | `(−d·sin45, 0, d·cos45)` (kişinin sağı = −X) |
+| `left45` | `(+d·sin45, 0, d·cos45)` |
+| `right90` | `(−d, 0, 0)` |
+| `left90` | `(+d, 0, 0)` |
+| `bottom` | `(0, −d·sin55, d·cos55)` (yukarı bakar, burun deliklerini gösterir) |
+
+---
+
+## 4. Burun araçları: tek matematik (Python referansı = JS)
+
+Her aracın yer değiştirmesi **orijinal** mesh üzerinden hesaplanır ve yer değiştirmeler **toplanır**:
+
+```
+v' = v0 + Σ_k d_k(v0, value_k)
+```
+Bu yüzden sıra önemli değildir. Başka araç aktif değilken ağırlığı 1 olan vertex'ler tam olarak slider değeri kadar hareket eder.
+
+| op | `d(v0, value)` (yalnız `idx` içindeki vertex'ler, ağırlık `w`) |
+|---|---|
+| `translate` | `w · (value/1000) · axis` |
+| `rotate` | `Rot(axis, w · value°) · (v0 − pivot) + pivot − v0` (açı ağırlıkla çarpıldığı için kenarda yumuşak geçer) |
+| `scale_x` | `(w · value / ref_width_mm) · (v0.x, 0, 0)`. Orta hatta göre simetriktir, `x = 0` sabit kalır. Referans genişlik tam `value` mm değişir |
+
+| Araç (id) | op | Merkez / bölge | Başlangıç yarıçapları (iç → dış) | Referans görünüm |
+|---|---|---|---|---|
+| Sırt kemeri `dorsal_hump` (−4/+2 mm) | translate, axis +Z | rhinion | 3 → 11 mm | `right90` |
+| Uç çıkıklığı `tip_projection` (±4 mm) | translate, axis +Z | pronasale | 3 → 14 mm | `right90` |
+| Uç kalkıklığı `tip_rotation` (±15°) | rotate, axis +X, pivot subnasale (+ = uç yukarı) | pronasale | 4 → 14 mm | `right90` |
+| Uç genişliği `tip_width` (−3/+1 mm) | scale_x, ref = dome_l–dome_r | pronasale | 4 → 10 mm | `bottom` |
+| Kanat tabanı `alar_base` (−4/+2 mm) | scale_x, ref = alar_l–alar_r | alar_l, alar_r (yansımalı) | 3 → 10 mm | `bottom` |
+| Sırt genişliği `dorsum_width` (±2 mm) | scale_x, ref = dorsum_l–dorsum_r | rhinion | 4 → 12 mm | `front` |
+
+- **Ağırlık:** `w = 1 − smoothstep(r_in, r_out, geodesic(v, merkez))` uygulanır ve sonuç dilate edilmiş burun maskesiyle sınırlanır.
+  Jeodezik mesafe mesh kenar grafında `scipy.sparse.csgraph.dijkstra` ile bulunur (5023 vertex, ~10 ms).
+- Simetrik araçlarda mesafe `|x|` ile hesaplanır, yani yansıtılmış merkeze olan mesafenin minimumu alınır.
+- Ağırlıklar FLAME vertex'lerinde hesaplanır ve `flame_index` ile bölünmüş vertex'lere kopyalanır. Böylece dikişlerde yırtılma olmaz.
+- **Referans noktaları** FLAME şablonunda bir kez seçilir ve FLAME vertex indeksi olarak `assets/flame/nose_refs.json`'a yazılır (B, ilk saat). Kişiye göre konumları fit edilmiş mesh'ten okunur.
+- **Test** (`tools.py` içinde): her araç için `value = max` uygulanır. Ağırlığı 1 olan vertex'lerdeki ölçülen hareketin `value` ile 0.01 mm içinde eşleştiği kontrol edilir. Komşu üçgenlerde kenar uzunluğu oranı < 1.5 olmalıdır (basamak / yırtılma yok).
+
+---
+
+## 5. Modül tasarımları
+
+### A — Geometri
+
+**`flame.py`**
+- pkl dosyası `encoding="latin1"` ile yüklenir, chumpy dizileri `np.array`'e çevrilir.
+- `forward(β[:100], ψ[:50]) = v_template + S·β + E·ψ` (LBS yok).
+- Ayrıca maskeler (`nose`, `face`), landmark embedding (`lmk_face_idx`, `lmk_b_coords`, MediaPipe indeksleri) ve barycentric ile 3D landmark hesabı bu modülde yer alır.
+- İlk iş: embedding'in FLAME 2023 topolojisiyle uyumlu olduğunu doğrula (vertex sayısı 5023 mü?).
+
+**`preprocess.py`**
+- HEIC dosyaları `pillow-heif` ile açılır, ardından `ImageOps.exif_transpose` uygulanır.
+- Uzun kenar 1600 px'e küçültülür ve `f` buna göre ölçeklenir.
+- Landmark: MediaPipe **Tasks FaceLandmarker** (478 nokta ve `facial_transformation_matrix`). Bu matris R'nin başlangıç değeri olarak kullanılır.
+- Segmentasyon: MediaPipe `selfie_multiclass_256x256` (saç / yüz derisi / gövde, Apache-2.0). Burun maskesi landmark'ların dış bükey zarfından çıkarılır. Ağır bir face-parsing modeli gerekmez.
+- Uyarılar:
+  - bulanıklık (Laplacian varyansı < eşik)
+  - yüz bulunamadı
+  - yaw etiketle uyuşmuyor
+  - yüz çok küçük
+  - aşırı ifade (MediaPipe blendshape `jawOpen`, `mouthSmile` > 0.4)
+
+**`fit.py`** (PyTorch, CPU'da da birkaç saniye)
+1. Rijit aşama (150 adım, Adam): görüş başına `R_i` (axis-angle) ve `t_i`. Ortak parametre `log f`.
+2. Şekil aşaması (300 adım): β ve ψ eklenir. Kayıplar:
+   - landmark reprojeksiyonu (Huber, burun landmark'ları ×3 ağırlık)
+   - `‖β‖²` ve `‖ψ‖²` önselleri
+3. 90° görüşlerde MediaPipe zayıf kalır. Bu görüşlerde landmark ağırlığı düşürülür ve görüş sadece `nose.py`'deki profil kaybına girer.
+
+**`nose.py`**
+- Burun maskesindeki vertex'lere `δ` (N×3) offset'i eklenir.
+- Kayıplar:
+  - tüm görüşlerde burun landmark'ları (45° görüşler burun derinliğini üçgenler, kişiye özgülüğün ana kaynağı budur)
+  - ±90° varsa profil kaybı: maskenin her satırındaki en dış x ile projekte edilmiş burun vertex'lerinin `logsumexp` yumuşak max'ı karşılaştırılır
+  - Laplacian düzgünlük
+  - maske sınırında `δ → 0`
+- **LYHM PCA kapsam dışıdır.** Veri elde ve zaman kalırsa yarın sabah eklenir.
+
+### B — Doku + Araçlar
+
+**`uv.py`** (bir kez çalışır, sonuç `assets/flame/uv.npz`)
+- Önce FLAME 2023 Open zip'inde UV'li şablon var mı bakılır. Yoksa xatlas kullanılır: `vmapping` doğrudan `flame_index` olur.
+- Aynı dosyaya **texel → (yüz, barycentric)** rasteri de ön hesaplanıp yazılır (2048² için birkaç saniye).
+
+**`texture.py`**
+1. Texel'in 3D konumu ve normali hesaplanır, her görüşe projekte edilip `cv2.remap` ile örneklenir.
+2. Görünürlük Open3D `RaycastingScene` ile belirlenir: kameradan texel'e ışın atılır, ilk çarpılan yüz aynı mı diye bakılır.
+3. Ağırlık: `cos(normal, bakış)^3 × yüz maskesi × görünürlük`. Maske kenarları 15 px erode edilip yumuşatılır.
+4. Renk eşitleme: her görüş için Lab uzayında, ön görüşle örtüşen texel'lerde ortalama ve std eşlenir.
+5. **v1:** ağırlıklı ortalama. **v2:** 4 seviyeli Laplacian piramit blending.
+6. Boşluklar (kafa arkası, ağız içi): önce push-pull doldurma, sonra UV adalarının kenarına 8 px dilatasyon (dikiş izi olmasın diye).
+7. `out/debug/` altına doku ve görüş başına ağırlık haritaları yazılır.
+
+**`tools.py`**: bölüm 4'teki ağırlıkları, referans noktalarını, Python referans deformasyonunu ve testini içerir.
+
+**`export.py`**: bölünmüş vertex'ler, UV ve doku ile GLB üretir. Ayrıca `tools.json` ve `report.json` yazar.
+
+### C — Sunucu + Ön yüz
+
+**`server.py`**: bölüm 3.6'daki API. Arka plan iş parçacığında `pipeline.run(job, progress_cb)` çağrılır.
+
+**`frontend/`** (Vite, vanilla JS, Three.js)
+
+| Dosya | İçerik |
+|---|---|
+| `main.js` | yükleme ekranı → ilerleme → görüntüleyici akışı |
+| `upload.js` | 3 etiketli alan + isteğe bağlı alanlar. HEIC önizlemesi tarayıcıda çıkmayabilir, dosya adı göstermek yeterli. Uyarılar backend'den gelir |
+| `viewer.js` | `GLTFLoader`, `OrbitControls`, `MeshBasicMaterial`, sRGB çıktı |
+| `tools.js` | slider'lar (anlık mm / derece değeri). `BufferAttribute` güncellemesi bölüm 4'e birebir uyar. Araç seçilince `view`'a yumuşak kamera geçişi yapılır |
+| `views.js` | bölüm 3.7'deki 6 butonlu görünüm |
+| `compare.js` | iki mesh (orijinal geometri klonu ve düzenlenmiş), **tek doku ve tek kamera** paylaşır. Yan yana modda iki viewport `setScissor` ile çizilir. Perde modunda önce orijinal tam ekran, sonra düzenlenmiş perdenin solunda scissor ile çizilir |
+| `history.js` | slider bırakıldığında değer anlık görüntüsü yığına eklenir. Geri al ve sıfırla buradan çalışır |
+| `export.js` | sunucudan gelen düzenlenmemiş GLB baytları + `changes.json` (`{version, tools: {id: value}, units, created_at}`) |
+
+---
+
+## 6. Hata durumunda yedek zinciri ("Kişi 1 asla çökmez")
+
+`pipeline.py` her adımı `try/except` içinde çalıştırır. Hata olursa adımın yedeği kullanılır, `report.json`'a `fallbacks` olarak yazılır ve kullanıcıya uyarı gösterilir.
+
+| Adım hata verirse | Yedek |
+|---|---|
+| Bir görüşte landmark yok | O görüş atılır (ön görüş de yoksa iş durur ve net bir hata mesajı döner) |
+| `fit` şekil aşaması | Sadece rijit fit ve β = 0 |
+| `nose` | `vertices_flame` kullanılır |
+| Laplacian blending | Ağırlıklı ortalama |
+| `texture` tamamen | Ön görüşten basit projeksiyon, o da olmazsa düz ten rengi |
+| `tools` jeodezik | Öklid mesafesiyle aynı smoothstep |
+
+---
+
+## 7. Zaman planı (Türkiye saati)
+
+| Saat | Kilometre taşı | "Bitti" kontrolü |
+|---|---|---|
+| **15:30–16:30** | **M0: sözleşmeler ve mock'lar.** A: `flame.py` + `cli mock`. B: assets, UV kararı, `nose_refs.json`. C: Vite + FastAPI iskeleti, mock GLB'yi gösterme | Rastgele β ile `.obj` (burun kırmızı). Tarayıcıda mock baş dönüyor |
+| **16:30–20:00** | **M1: modüller tek başına.** A: preprocess + fit. B: texture v1 + tools + export (mock fit ile). C: yükleme, ilerleme, 6 görünüm, 6 slider (mock tools.json ile) | A: mesh fotoğrafların üstüne projekte. B: mock üzerinde dokulu GLB ve tools testi geçiyor. C: slider'lar mock başı deforme ediyor |
+| **20:00–21:00** | **M2: ilk uçtan uca entegrasyon** (`data/test-biz`) → etiket `v0.1` | Yüklemeden düzenlenebilir modele tarayıcıda, süre logu ile |
+| **21:00–00:30** | **M3:** `nose.py`, karşılaştırma (yan yana + perde), geri al, dışa aktar, uyarılar → etiket `v0.2` | Zorunlu F1–F12 listesi tek tek işaretlenir |
+| 00:30–08:00 | Uyku | |
+| **08:00–10:30** | Kalite: Laplacian blending, 4096 doku, araç bölgelerinin ince ayarı. Bonuslar yalnızca her şey yeşilse | Öncesi / sonrası görselleri `out/debug/` |
+| **10:30** | **Özellik dondurma.** Bundan sonra sadece hata düzeltmesi | |
+| 10:30–12:00 | README: kurulum, donanım, model ve lisans tablosu, mimari. Temiz makinede kurulum denemesi → `v1.0` | |
+| **12:30** | Kod donar | |
+
+Kesin kapsam dışı (zaman kalırsa sırayla): LYHM burun PCA, video kareleri, ölçüm çizgileri (F15), fark haritası (F16), pafta (F17).
+
+---
+
+## 8. Bağımlılıklar ve lisanslar (README tablosunun taslağı)
+
+| Bileşen | Lisans | Not |
+|---|---|---|
+| FLAME 2023 Open | CC-BY-4.0 | atıf gerekli |
+| MediaPipe + FaceLandmarker / selfie_multiclass modelleri | Apache-2.0 | |
+| PyTorch | BSD-3 | |
+| NumPy, SciPy, OpenCV (opencv-python) | BSD / Apache-2.0 | |
+| Open3D | MIT | |
+| trimesh | MIT | |
+| xatlas (python-xatlas) | MIT | |
+| pillow, pillow-heif | HPND / BSD-3 (libheif LGPL) | HEIC için **eklendi** |
+| FastAPI, uvicorn, python-multipart | MIT / BSD | |
+| Three.js, Vite | MIT | |
+| LYHM (kullanılırsa) | araştırma amaçlı | **ticari değil**, işaretle |
+
+---
+
+## 9. Ekip çalışma kuralları
+
+- `python -m backend.cli data/test-biz` komutu `main`'de **her zaman** çalışır. Push etmeden önce herkes bunu çalıştırır.
+- Her modül `out/debug/<modül>_*.png` üretir. M0, M1 ve M2'de debug görselleri ekipçe birlikte kontrol edilir.
+- Sözleşme (bölüm 3–4) değişikliği gerekirse önce bu dosya güncellenir, sonra kod.
+- `out/` ve `assets/` klasörlerini `git add` etmeyin.
