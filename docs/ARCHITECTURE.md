@@ -135,7 +135,7 @@ fotoğrafta burun görüntünün **soluna** bakar, kişinin **sol** yanağı gö
 
 | Yöntem | Yol | Açıklama |
 |---|---|---|
-| POST | `/api/jobs` | multipart alanları: `front`, `right45`, `left45` zorunlu; `right90`, `left90`, `video` isteğe bağlı. Yanıt `{job_id}` |
+| POST | `/api/jobs` | multipart alanları: `front`, `right45`, `left45` zorunlu; `right90`, `left90`, `alt` (alttan, burun altı), `video` isteğe bağlı. Yanıt `{job_id}` |
 | GET | `/api/jobs/{id}` | `{status: queued\|running\|done\|failed, step, progress: 0–1, elapsed_s, timings: {step: s}, warnings: [str]}` |
 | GET | `/api/jobs/{id}/model.glb` | |
 | GET | `/api/jobs/{id}/tools.json` | |
@@ -230,7 +230,9 @@ Bu yüzden sıra önemli değildir. Başka araç aktif değilken ağırlığı 1
    - yanak/çene ovali: MediaPipe'ın oval noktaları (FLAME gömmesinde yok) FLAME yüz maskesinin dış sınır eğrisine
      kayan nokta-eğri mesafesiyle bağlanır. Ön görüşte hepsi; 45°'de yakın taraf + çene (uzak taraf kapalı).
    - `‖β‖²` ve `‖ψ‖²` önselleri
-3. 90° görüşlerde MediaPipe zayıf kalır. Bu görüşlerde landmark ağırlığı düşürülür ve görüş sadece `nose.py`'deki profil kaybına girer.
+3. 90° görüşlerde MediaPipe landmark'ı hiç kullanılmaz (görünmeyen yarım yüzü uydurur; eski "yaw ≥ 55° ise kullan" kuralı
+   gerçek profilin ~50° okunmasıyla sınırdaydı, aynı fotoğraf yeniden sıkıştırılınca yol değiştiriyordu). Görüş yalnız
+   profil noktalarıyla ve `nose.py`'deki profil kaybıyla oturur.
    90° kamerası profil noktalarına (glabella, nasion, burun ucu, subnasale, üst dudak) oturur; nominal yönü ön kamera ·
    Ry(∓90°). Nominalden sapma kamera ekseninde ayrıştırılır: görüntü düzlemindeki dönüş (baş kaldırma) noktalarca
    belirlenir, ~N(0, 8°); görüntü dışı iki dönüş (sağa-sola, yukarı-aşağı) orta hattaki noktaları kaydırmaz, profili
@@ -243,12 +245,22 @@ Bu yüzden sıra önemli değildir. Başka araç aktif değilken ağırlığı 1
    15 mm'de doğrusal geçiş; en büyük kenar gerilmesi ×2.5'i geçerse kaydırma küçültülür). Yüz maskesi
    (burun, landmark'lar, çene hattı) ve kulak memesinin altındaki boyun birebir aynı kalır: burun ve fit hataları
    değişmez. İki yan 10 mm'den fazla ayrışırsa (profil kamera duruşu şüpheli) düzeltme yapılmaz.
+5. Alttan görüş (`alt`, isteğe bağlı): fit'e girmez (5 görüşlü sonuç birebir aynı kalır). Fit bittikten sonra kamerası
+   son mesh sabitken burun dışı landmark'larla PnP'den bulunur (odak ortak `log f` ölçeğiyle; hata 20 px@1600'ü
+   geçerse görüş atılır). Sonuç dizilerinin sonuna eklenir, `reproj_px_mean` ortalamasına girmez. Doku bu fotoğraftan
+   burun altını, çene altını alır.
 
 **`nose.py`**
 - Burun maskesindeki vertex'lere `δ` (N×3) offset'i eklenir.
 - Kayıplar:
   - tüm görüşlerde burun landmark'ları (45° görüşler burun derinliğini üçgenler, kişiye özgülüğün ana kaynağı budur)
   - ±90° varsa profil kaybı: maskenin her satırındaki en dış x ile projekte edilmiş burun vertex'lerinin `logsumexp` yumuşak max'ı karşılaştırılır
+  - alttan görüş varsa burun deliği kaybı: preprocess delikleri MediaPipe burun bölgesindeki iki koyu blob olarak bulur
+    (orta hattın iki yanında, subnasale'nin üstünde; bıyık elenir; pitch > −20° ise alttan sayılmaz). Şablondaki delik
+    ağzı halkaları (`NOSTRIL_RIMS`, yanda 11 vertex) projekte edilip kontura iki yönlü chamfer ile oturur (σ 3 px).
+    PnP kayması için görüşe 2B öteleme serbest (önsel 10 px). Test kişilerinde kontur hatası 6–8 px → 1.2–1.5 px,
+    model delik alanı fotoğrafın %31–49'undan %67–72'sine çıkar; profil, landmark ve burun ölçüleri değişmez (kanat
+    genişliği +0.1–0.9 mm). MediaPipe'ın alttan burun noktaları bıyık / dudak üstüne düştüğü için landmark kaybına girmez.
   - Laplacian düzgünlük
   - maske sınırında `δ → 0`
 - **LYHM PCA kapsam dışıdır.** Veri elde ve zaman kalırsa yarın sabah eklenir.

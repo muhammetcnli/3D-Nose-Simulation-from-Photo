@@ -329,6 +329,9 @@ def fit(views: dict, steps_rigid: int = STEPS_RIGID, steps_shape: int = STEPS_SH
     refs = _load_refs()
     dt = torch.float32
 
+    from backend.preprocess import EXTRA_VIEWS
+    extra = {n: v for n, v in views.items() if n in EXTRA_VIEWS}       # alttan: fit'e girmez, poz en sonda (PnP)
+    views = {n: v for n, v in views.items() if n not in EXTRA_VIEWS}
     lmk_views = [n for n, v in views.items() if v.lmk_ok]
     prof_views = [n for n, v in views.items() if not v.lmk_ok and len(getattr(v, "profile_points", {}) or {}) >= 3]
     if "front" not in lmk_views:
@@ -615,6 +618,16 @@ def fit(views: dict, steps_rigid: int = STEPS_RIGID, steps_shape: int = STEPS_SH
         for n in ear_sel:
             ear_info[n]["d_mm"] = round(ear_gap_mm(n, vs), 1)
 
+    names = list(names)
+    for n, v in extra.items():
+        cam = _pose_extra(fl, verts, v, float(torch.exp(log_f.detach())))
+        if cam is None:
+            if v.lmk_ok:                                   # yüz bulunamadıysa preprocess zaten uyardı
+                warnings.append(f"{_tr(n)} fotoğraf modele oturtulamadı, kullanılmadı.")
+            continue
+        names.append(n); Ks.append(cam[0]); Rs.append(cam[1]); ts.append(cam[2]); err.append(cam[3])
+        oerr.append(float("nan"))
+
     ic = float(np.linalg.norm(verts[refs["en_l"]] - verts[refs["en_r"]]) * 1000)
     if not INTERCANTHAL_RANGE_MM[0] <= ic <= INTERCANTHAL_RANGE_MM[1]:
         warnings.append(f"Ölçek şüpheli: iç göz köşeleri arası {ic:.1f} mm (beklenen 28–38 mm).")
@@ -623,6 +636,39 @@ def fit(views: dict, steps_rigid: int = STEPS_RIGID, steps_shape: int = STEPS_SH
                      t=np.array(ts), reproj_px=np.array(err, dtype=np.float32), intercanthal_mm=ic,
                      timings=timings, warnings=warnings, oval_px=np.array(oerr, dtype=np.float32), ear=ear_info,
                      head_depth_mm=shift, head_depth_req_mm=shift_req)
+
+
+EXTRA_REPROJ_MAX = 20.0   # px @1600: ek görüşte (alttan) burun dışı landmark'ların PnP hatası bundan büyükse kullanılmaz
+
+
+def _tr(n: str) -> str:
+    from backend.preprocess import VIEW_TR
+    return VIEW_TR.get(n, n)
+
+
+def _pose_extra(fl, verts: np.ndarray, v, f_scale: float):
+    """Ek görüşün (alttan) kamerası: son mesh sabit, burun dışı landmark'larla PnP (EPnP + Levenberg–Marquardt).
+    Odak diğer görüşlerle aynı ölçekte (fit'teki ortak log_f). (K, R, t, ortalama hata px) ya da None."""
+    if not v.lmk_ok:
+        return None
+    X = fl.landmarks_3d(verts.astype(np.float64))
+    obs = v.landmarks[fl.lmk_mp_index, :2].astype(np.float64)
+    rig = ~fl.lmk_is_nose                                  # burun şekli henüz bu görüşe göre değil: pozu bozmasın
+    K = v.K.astype(np.float64).copy()
+    K[0, 0] *= f_scale
+    K[1, 1] *= f_scale
+    ok, rv, tv = cv2.solvePnP(X[rig], obs[rig], K, None, flags=cv2.SOLVEPNP_EPNP)
+    if not ok:
+        return None
+    ok, rv, tv = cv2.solvePnP(X[rig], obs[rig], K, None, rv, tv, True, cv2.SOLVEPNP_ITERATIVE)
+    R, t = cv2.Rodrigues(rv)[0], tv.ravel()
+    xc = X[rig] @ R.T + t
+    if not ok or (xc[:, 2] <= 0).any():
+        return None
+    e = float(np.linalg.norm((xc @ K.T)[:, :2] / xc[:, 2:3] - obs[rig], axis=1).mean())
+    if e * 1600.0 / max(v.image.shape[:2]) > EXTRA_REPROJ_MAX:
+        return None
+    return K, R, t, e
 
 
 def _vertex_normals(v: np.ndarray, f: np.ndarray) -> np.ndarray:

@@ -9,6 +9,9 @@ Burada yalnız burun bölgesi serbest bırakılır:
 - ±90° profil kaybı: burun yüzeyinden yoğun örnekler kameraya projekte edilir, her satırda yumuşak max
   (logsumexp) fotoğraftaki siluetin en dış x'i ile karşılaştırılır (nasion → subnasale satırları)
 - ön / 45° landmark kaybı: fit ile aynı Huber, burun noktaları ×3 (45° görüşler burun derinliğini üçgenler)
+- alttan (isteğe bağlı): şablondaki burun deliği ağız halkaları (iki yanda 11 vertex) projekte edilir, fotoğraftaki
+  delik konturuna iki yönlü chamfer ile oturur (halka → kontur uzaklık dönüşümü, kontur → en yakın halka örneği).
+  Alttan kameranın PnP kayması için küçük bir 2B öteleme serbest: delik boyu / biçimi / aralığı bilgi olarak kalır.
 - düzenlileştirme: δ'nın Laplacian'ı (pürüzsüz), ‖δ‖² (görülmeyen yerde FLAME'de kal), sol-sağ simetri
 Kameralar fit'teki gibi sabit kalır.
 """
@@ -38,6 +41,16 @@ NOSE_WEIGHT = 3.0
 LAMBDA_LAP = 10.0             # mm cinsinden δ Laplacian'ı
 LAMBDA_DELTA = 0.02           # mm² başına
 LAMBDA_SYM = 1.0
+# burun deliği ağız halkaları (FLAME 2023 şablonu: normal yönünde 12 mm içinde yüzeye çarpan boşluk vertex'lerinin
+# alttaki sınır halkası; +x kişinin solu). Alttan bakınca aynı dönüş yönünde sıralı.
+NOSTRIL_RIMS = ((490, 2172, 469, 471, 478, 479, 758, 488, 773, 770, 491),
+                (1632, 1633, 2244, 2247, 1630, 2232, 1615, 1614, 1395, 1393, 3180))
+NOSTRIL_EDGE_SAMPLES = 4      # halka kenarı başına örnek
+NOSTRIL_CONTOUR_PTS = 48      # fotoğraf konturundan eşit aralıklı nokta
+SIGMA_NOSTRIL = 3.0           # px @1600: delik kenarı gölgeli, segmentasyondan bulanık
+NOSTRIL_WEIGHT = 1.0
+NOSTRIL_TAU = 1.0             # px: kontur → halka soft-min sıcaklığı
+NOSTRIL_SHIFT_SIGMA = 10.0    # px @1600: alttan kameranın 2B öteleme önseli
 
 
 @dataclass
@@ -47,6 +60,7 @@ class NoseResult:
     silhouette_err_px: dict = field(default_factory=dict)      # görüş → (önce, sonra) ortalama |fark|
     silhouette_err_mm: dict = field(default_factory=dict)      # görüş → (önce, sonra), burun ucu derinliğinde
     landmark_err_px: dict = field(default_factory=dict)        # görüş → (önce, sonra) burun landmark'ları
+    nostril_err_px: dict = field(default_factory=dict)         # alttan görüş → (önce, sonra) delik kontur chamfer'ı
     max_delta_mm: float = 0.0
     timings: dict = field(default_factory=dict)
 
@@ -163,10 +177,11 @@ def refine(views: dict, res, steps: int = STEPS, verbose: bool = False) -> NoseR
     lmk_tri = torch.as_tensor(fl.lmk_vert_idx[lmk_use])
     lmk_b = T(fl.lmk_b_coords[lmk_use])
     lmk_w = T(np.where(fl.lmk_is_nose[lmk_use], NOSE_WEIGHT, 1.0))
+    from backend.preprocess import EXTRA_VIEWS
     lmk_obs, lmk_scale = {}, {}
     for n in res.view_names:
         v = views[n]
-        if v.lmk_ok:
+        if v.lmk_ok and n not in EXTRA_VIEWS:      # alttan: MediaPipe burun noktaları bıyık / dudak üstüne düşüyor
             L = v.landmarks[fl.lmk_mp_index, :2]
             lmk_obs[n] = T(L[lmk_use])
             lmk_scale[n] = 1000.0 / float(np.linalg.norm(L.max(0) - L.min(0))) / SIGMA_LMK
@@ -192,6 +207,53 @@ def refine(views: dict, res, steps: int = STEPS, verbose: bool = False) -> NoseR
         keep = inband & (o > rmax[row] - CAND_MARGIN)
         cand[n] = (tri[torch.as_tensor(keep)], bc[torch.as_tensor(keep)])
 
+    # alttan: burun deliği konturları (iki yan) ve uzaklık dönüşümü; halka ↔ delik eşlemesi görüntüde x sırasıyla
+    import cv2
+    nos = {}
+    rims = [torch.as_tensor(np.array(r)) for r in NOSTRIL_RIMS]
+    fr = torch.arange(NOSTRIL_EDGE_SAMPLES, dtype=dt) / NOSTRIL_EDGE_SAMPLES
+
+    def rim_samples(V, r):
+        a, b = V[r], V[torch.roll(r, -1)]
+        return (a[:, None] + fr[None, :, None] * (b - a)[:, None]).reshape(-1, 3)
+
+    for n in res.view_names:
+        m = getattr(views[n], "nostril_mask", None)
+        if m is None:
+            continue
+        H, Wd = m.shape
+        edge = np.zeros((H, Wd), np.uint8)
+        conts = []
+        for lab in (1, 2):
+            cs, _ = cv2.findContours((m == lab).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+            c = max(cs, key=len)
+            cv2.drawContours(edge, [c], -1, 1, 1)
+            c = c[:, 0, :].astype(np.float64)
+            conts.append(c[np.linspace(0, len(c), NOSTRIL_CONTOUR_PTS, endpoint=False).astype(int)])
+        dist = cv2.distanceTransform((1 - edge).astype(np.uint8), cv2.DIST_L2, 5)
+        with torch.no_grad():
+            rx = [float(project(n, V0[r]).mean(0)[0]) for r in rims]
+        cx = [float(c[:, 0].mean()) for c in conts]
+        conts = [conts[i] for i in np.argsort(cx)]
+        conts = [conts[int(np.argsort(np.argsort(rx))[k])] for k in range(2)]
+        sc = max(H, Wd) / 1600.0
+        nos[n] = {"dist": T(dist)[None, None], "conts": [T(c) for c in conts], "sigma": SIGMA_NOSTRIL * sc,
+                  "shift_sigma": NOSTRIL_SHIFT_SIGMA * sc, "size": (Wd, H)}
+    shift = {n: torch.zeros(2, dtype=dt, requires_grad=True) for n in nos}
+
+    def nostril_err(n, V, sh):
+        """(halka → kontur, kontur → halka) ortalamaları, px; iki delik."""
+        o = nos[n]
+        Wd, H = o["size"]
+        fwd, bwd = [], []
+        for r, c in zip(rims, o["conts"]):
+            p = project(n, rim_samples(V, r)) + sh
+            g = torch.stack([2 * p[:, 0] / (Wd - 1) - 1, 2 * p[:, 1] / (H - 1) - 1], -1)[None, None]
+            fwd.append(torch.nn.functional.grid_sample(o["dist"], g, align_corners=True, padding_mode="border")[0, 0, 0])
+            dd = torch.cdist(c, p)
+            bwd.append(-NOSTRIL_TAU * torch.logsumexp(-dd / NOSTRIL_TAU, dim=1))
+        return torch.cat(fwd), torch.cat(bwd)
+
     def silhouette(n, V):
         ys, _, sgn = prof[n]
         ctri, cbc = cand[n]
@@ -213,6 +275,10 @@ def refine(views: dict, res, steps: int = STEPS, verbose: bool = False) -> NoseR
             total = total + 0.5 * (huber(e).sum(-1) * lmk_w).sum()
         for n, (ys, obs, _) in prof.items():
             total = total + PROF_WEIGHT * 0.5 * huber((silhouette(n, V) - obs) / SIGMA_PROF).sum()
+        for n, o in nos.items():
+            fwd, bwd = nostril_err(n, V, shift[n])
+            total = total + NOSTRIL_WEIGHT * 0.5 * (huber(fwd / o["sigma"]).sum() + huber(bwd / o["sigma"]).sum())
+            total = total + 0.5 * (shift[n] ** 2).sum() / o["shift_sigma"] ** 2
         dmm = W * d * 1000.0
         lap = dmm - torch.zeros_like(dmm).index_add(0, L_rows, L_vals[:, None] * _gather(dmm, L_cols, pos))
         total = total + 0.5 * LAMBDA_LAP * (lap ** 2).sum() + 0.5 * LAMBDA_DELTA * (dmm ** 2).sum()
@@ -230,20 +296,23 @@ def refine(views: dict, res, steps: int = STEPS, verbose: bool = False) -> NoseR
         out[m] = dmm[loc[m]]
         return out
 
-    def errors(V):
-        sil, lmk = {}, {}
+    def errors(V, with_shift=False):
+        sil, lmk, nerr = {}, {}, {}
         with torch.no_grad():
+            for n in nos:
+                fwd, bwd = nostril_err(n, V, shift[n] if with_shift else torch.zeros(2, dtype=dt))
+                nerr[n] = (float(fwd.mean()) + float(bwd.mean())) / 2
             for n, (ys, obs, _) in prof.items():
                 sil[n] = float((silhouette(n, V) - obs).abs().mean())
             for n, o in lmk_obs.items():
                 X = (V[lmk_tri] * lmk_b[..., None]).sum(-2)
                 e = (project(n, X) - o).norm(dim=-1)
                 lmk[n] = float(e[torch.as_tensor(fl.lmk_is_nose[lmk_use])].mean())
-        return sil, lmk
+        return sil, lmk, nerr
 
-    sil0, lmk0 = errors(V0)
+    sil0, lmk0, nos0 = errors(V0)
     t1 = time.perf_counter()
-    opt = _Adam([{"params": [d], "lr": LR}])
+    opt = _Adam([{"params": [d], "lr": LR}] + ([{"params": list(shift.values()), "lr": 0.5}] if shift else []))
     for i in range(steps):
         opt.zero_grad()
         loss = loss_fn()
@@ -256,7 +325,8 @@ def refine(views: dict, res, steps: int = STEPS, verbose: bool = False) -> NoseR
     with torch.no_grad():
         V = verts()
         delta = (V - V0).numpy()
-    sil1, lmk1 = errors(V)
+    sil1, lmk1, nos1 = errors(V, with_shift=True)
+    nos0 = errors(V0, with_shift=True)[2]       # öncesi de aynı kamera ötelemesiyle: fark yalnız burun şeklinden
     mm = {}
     for n in prof:
         K, R, t = res.K[res.view_names.index(n)], res.R[res.view_names.index(n)], res.t[res.view_names.index(n)]
@@ -266,6 +336,7 @@ def refine(views: dict, res, steps: int = STEPS, verbose: bool = False) -> NoseR
         vertices=V.numpy().astype(np.float32), delta=delta.astype(np.float32),
         silhouette_err_px={n: (sil0[n], sil1[n]) for n in prof}, silhouette_err_mm=mm,
         landmark_err_px={n: (lmk0[n], lmk1[n]) for n in lmk0},
+        nostril_err_px={n: (nos0[n], nos1[n]) for n in nos0},
         max_delta_mm=float(np.linalg.norm(delta, axis=1).max() * 1000),
         timings={"setup": t1 - t0, "optimize": t2 - t1})
 

@@ -43,7 +43,13 @@ MAX_SIDE = 1600
 # (3:4). Eski 1.2·max ≈ 41 mm eşdeğerdi: f %60 fazla → kamera uzakta, perspektif zayıf, burun şekli bozuluyordu.
 DEFAULT_F35_MM = 26.0
 VIEW_YAW = {"front": 0.0, "right45": 45.0, "left45": -45.0, "right90": 90.0, "left90": -90.0}
-VIEW_TR = {"front": "Ön", "right45": "Sağ 45°", "left45": "Sol 45°", "right90": "Sağ profil", "left90": "Sol profil"}
+# İsteğe bağlı ek görüş: alttan (bazal), burun delikleri ve kanat tabanı görünür. Fit'e girmez; poz fit sonrası
+# landmark'larla bulunur, nose.py burun deliği konturlarını oturtur, doku da bu fotoğraftan burun altını alır.
+EXTRA_VIEWS = ("alt",)
+VIEW_TR = {"front": "Ön", "right45": "Sağ 45°", "left45": "Sol 45°", "right90": "Sağ profil", "left90": "Sol profil",
+           "alt": "Alt (burun altı)"}
+ALT_PITCH_MAX = -20.0     # MediaPipe pitch'i (alttan çekimde ~ -40°); bundan büyükse burun altı görünmüyor
+NOSTRIL_MIN_PX = 150      # 1600 px'lik görüntüde burun deliği blobu en az bu kadar piksel
 REQUIRED = ("front", "right45", "left45")
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".heic", ".heif")
 
@@ -53,7 +59,10 @@ FACE_MIN_FRAC = 0.18      # yüz yüksekliği / görüntü yüksekliği
 EXPR_MAX = 0.4            # mouthSmile*, jawOpen
 YAW_TOL_FRONT = 20.0
 YAW_MIN_45, YAW_MAX_45 = 15.0, 70.0
-YAW_MIN_RELIABLE_90 = 55.0  # 90° görüşte bundan küçük yaw bulunursa landmark'lar yanlış yüze aittir
+# ±90° görüşte MediaPipe landmark'ı kullanılmaz: görünmeyen yarım yüzü uydurur ve gerçek profilde yaw'ı ~50° okur.
+# Eski kural (yaw ≥ 55° ise kullan) eşiğin tam sınırındaydı: aynı profil JPEG yeniden sıkıştırılınca landmark yoluna
+# geçiyor, 90° kamera sınırı da uygulanmıyordu (Salih EXIF'siz: burun farkı 0.63 mm, siluet 1.6 mm; hep profil
+# yolu: 0.21 mm, 0.41 mm). 90° görüş her zaman profil noktaları + nose.py profil kaybıyla oturur.
 
 SEG_BG, SEG_HAIR, SEG_BODY, SEG_FACE, SEG_CLOTHES, SEG_OTHER = range(6)
 
@@ -110,10 +119,10 @@ def load_image(path: str | Path, max_side: int = MAX_SIDE) -> tuple[np.ndarray, 
 
 
 def find_views(person_dir: str | Path) -> dict[str, Path]:
-    """Klasördeki front / right45 / left45 / right90 / left90 dosyaları (uzantı serbest)."""
+    """Klasördeki front / right45 / left45 / right90 / left90 (+ isteğe bağlı alt) dosyaları (uzantı serbest)."""
     person_dir = Path(person_dir)
     out = {}
-    for name in VIEW_YAW:
+    for name in (*VIEW_YAW, *EXTRA_VIEWS):
         for ext in IMAGE_EXTS:
             for cand in (person_dir / f"{name}{ext}", person_dir / f"{name}{ext.upper()}"):
                 if cand.exists():
@@ -147,6 +156,7 @@ class ViewData:
     warnings: list = field(default_factory=list)
     source: str = ""
     focal_exif: bool = True                              # odak EXIF'ten mi (yoksa DEFAULT_F35_MM varsayıldı)
+    nostril_mask: np.ndarray | None = None               # alt: burun delikleri (0 yok, 1 / 2 iki delik), bulunamazsa None
 
     @property
     def f(self) -> float:
@@ -162,6 +172,40 @@ class PreprocessResult:
     views: dict            # name -> ViewData (etiketler gerekirse düzeltilmiş)
     warnings: list         # tüm kullanıcı uyarıları
     fatal: str | None = None   # boş değilse iş durmalı (ör. ön fotoğrafta yüz yok)
+
+
+def _nostril_mask(img: np.ndarray, L: np.ndarray, nose_poly: np.ndarray) -> np.ndarray | None:
+    """Alttan görüş: burun delikleri. MediaPipe burun bölgesinde (genişletilmiş) koyu bloblar (L kanalı, Otsu ve en
+    koyu %25), orta hattın (burun ucu 1 → subnasale 2) iki yanında birer tane, subnasale'nin üstünde (bıyık elenir).
+    0 / 1 / 2 etiketli maske; iki yan da bulunamazsa None."""
+    H, W = img.shape[:2]
+    s = max(H, W) / 1600.0
+    k = int(round(41 * s)) | 1
+    region = cv2.dilate(nose_poly, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+    lum = cv2.cvtColor(img, cv2.COLOR_RGB2LAB)[..., 0]
+    vals = lum[region > 0]
+    if vals.size < 100:
+        return None
+    thr, _ = cv2.threshold(vals.reshape(-1, 1), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    dark = ((lum < min(thr, np.percentile(vals, 25))) & (region > 0)).astype(np.uint8)
+    o = max(3, int(round(5 * s)))
+    dark = cv2.morphologyEx(dark, cv2.MORPH_OPEN, np.ones((o, o), np.uint8))
+    n, lbl, st, cen = cv2.connectedComponentsWithStats(dark)
+    a, b = L[1, :2], L[2, :2]
+    ln = float(np.linalg.norm(b - a))
+    if ln < 1:
+        return None
+    ax = (b - a) / ln
+    nrm = np.array([-ax[1], ax[0]])
+    amin, amax = NOSTRIL_MIN_PX * s * s, 0.25 * float((region > 0).sum())
+    out = np.zeros((H, W), np.uint8)
+    for lab, sgn in ((1, 1.0), (2, -1.0)):
+        cand = [i for i in range(1, n) if np.sign((cen[i] - a) @ nrm) == sgn and (cen[i] - a) @ ax <= 0.8 * ln
+                and amin <= st[i, cv2.CC_STAT_AREA] <= amax]
+        if not cand:
+            return None
+        out[lbl == max(cand, key=lambda i: st[i, cv2.CC_STAT_AREA])] = lab
+    return out
 
 
 def _largest_component(mask: np.ndarray) -> np.ndarray:
@@ -304,7 +348,7 @@ class Preprocessor:
             Rmp = M[:3, :3] / np.linalg.norm(M[:3, :3], axis=0)   # olası ölçeği at
             yaw = float(np.degrees(np.arctan2(Rmp[2, 0], Rmp[0, 0])))
             pitch = float(np.degrees(np.arcsin(np.clip(-Rmp[1, 2], -1, 1))))
-            reliable = not (name.endswith("90") and abs(yaw) < YAW_MIN_RELIABLE_90)
+            reliable = not name.endswith("90")
             if reliable:
                 vd.landmarks = L
                 vd.R_init = _GL2CV @ Rmp
@@ -316,6 +360,10 @@ class Preprocessor:
         if vd.lmk_ok:
             pts = vd.landmarks[:, :2]
             cv2.fillPoly(nose, [np.round(pts[t]).astype(np.int32) for t in self.nose_tris], 255)
+
+        # alttan: burun delikleri (yeterince aşağıdan çekilmişse)
+        if name in EXTRA_VIEWS and vd.lmk_ok and vd.pitch is not None and vd.pitch <= ALT_PITCH_MAX:
+            vd.nostril_mask = _nostril_mask(img, vd.landmarks, nose)
 
         # profil (±90°): satır başına kişi maskesinin burun yönündeki en dış x'i + burun noktaları
         if name.endswith("90") and head.any():
@@ -416,6 +464,11 @@ class Preprocessor:
                 vd.warnings.append(f"{tr} fotoğrafta gülümseme algılandı, nötr ifade önerilir.")
             if bs.get("jawOpen", 0) > EXPR_MAX:
                 vd.warnings.append(f"{tr} fotoğrafta ağız açık görünüyor, nötr ifade önerilir.")
+        if vd.name == "alt" and vd.pitch > ALT_PITCH_MAX:
+            vd.warnings.append("Alttan fotoğraf yeterince aşağıdan çekilmemiş (burun delikleri görünmüyor); "
+                               "burun altı için kullanılmadı.")
+        elif vd.name == "alt" and vd.nostril_mask is None:
+            vd.warnings.append("Alttan fotoğrafta burun delikleri seçilemedi; yalnız doku için kullanıldı.")
         if vd.name == "front" and abs(vd.yaw) > YAW_TOL_FRONT:
             vd.warnings.append(f"Ön fotoğrafta baş düz karşıya bakmıyor (yaklaşık {vd.yaw:+.0f}°).")
         if vd.name.endswith("45"):
@@ -427,12 +480,13 @@ class Preprocessor:
 
     # ------------------------------------------------------------ tüm görüşler
     def run(self, images: dict[str, str | Path]) -> PreprocessResult:
-        views = {n: self.process_view(n, p) for n, p in images.items() if n in VIEW_YAW}
+        views = {n: self.process_view(n, p) for n, p in images.items() if n in VIEW_YAW or n in EXTRA_VIEWS}
         warnings: list[str] = []
         _fix_labels(views, warnings)
-        no_exif = [VIEW_TR[n] for n, v in views.items() if not v.focal_exif]
+        main = {n: v for n, v in views.items() if n not in EXTRA_VIEWS}   # alttan: odak ortak ölçekle, uyarı gereksiz
+        no_exif = [VIEW_TR[n] for n, v in main.items() if not v.focal_exif]
         if no_exif:
-            warnings.append(("Fotoğraflarda" if len(no_exif) == len(views) else ", ".join(no_exif) + " fotoğrafında")
+            warnings.append(("Fotoğraflarda" if len(no_exif) == len(main) else ", ".join(no_exif) + " fotoğrafında")
                             + f" EXIF yok (ör. WhatsApp'tan geçmiş); odak için telefon ana kamerası "
                             f"({DEFAULT_F35_MM:.0f} mm) varsayıldı. En iyi sonuç için orijinal fotoğrafları yükleyin.")
         for v in views.values():
