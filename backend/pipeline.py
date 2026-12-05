@@ -28,6 +28,8 @@ import cv2
 import numpy as np
 
 STEPS = ("preprocess", "fit", "nose", "texture", "tools", "export")
+STEP_TR = {"preprocess": "Ön işleme", "fit": "Yüz oturtma", "nose": "Burun ince ayarı", "texture": "Doku",
+           "tools": "Araçlar", "export": "Dışa aktarma"}
 
 
 class PipelineError(RuntimeError):
@@ -75,11 +77,11 @@ def run(job_dir: str, images: dict[str, str], progress_cb) -> dict:
         progress_cb(step_t["name"], STEPS.index(step_t["name"]) / len(STEPS), msg)
 
     def fallback(name: str, err: Exception, used: str, msg: str | None = None):
+        """Her yedek kullanıcıya uyarı olarak da gider: sessiz yedek hatayı gizler."""
         fallbacks.append({"step": name, "error": f"{type(err).__name__}: {err}", "used": used})
         detail = "" if isinstance(err, ModuleNotFoundError) else "\n" + traceback.format_exc()
         print(f"[pipeline] {name} yedeğe düştü ({used}): {err}{detail}")
-        if msg:
-            warn(msg)
+        warn(msg or f"{STEP_TR.get(name, name)} adımı tam çalışmadı; yedek kullanıldı ({used}).")
 
     # ---- 1) preprocess
     step("preprocess")
@@ -137,7 +139,7 @@ def run(job_dir: str, images: dict[str, str], progress_cb) -> dict:
         step("tools")
         step("export")
     except Exception as e:
-        fallback("texture", e, "basit projeksiyon")
+        fallback("texture", e, "basit projeksiyon", "Doku tam üretilemedi; basit projeksiyon kullanıldı.")
         _export_simple(job_dir, res, pr.views, step, fallback)
     timings[step_t["name"]] = round(time.perf_counter() - step_t["t"], 3)
     timings["total"] = round(time.perf_counter() - t_start, 3)
@@ -184,7 +186,8 @@ def _export_simple(job_dir: Path, res, views: dict, step, fallback) -> None:
         tj = export.tools_json(verts, fl.faces, fl.masks, refs, uvd)
     except Exception as e:
         tj = export.tools_json(fl.v_template.astype(np.float64), fl.faces, fl.masks, refs, uvd)
-        fallback("tools", e, "şablon baş üzerinde araçlar")
+        fallback("tools", e, "şablon baş üzerinde araçlar",
+                 "Düzenleme araçları kişinin yüzünde kurulamadı; ortalama baş üzerinden kuruldu.")
     step("export")
     export.write_glb(job_dir / "model.glb", verts, uvd, tex)
     (job_dir / "tools.json").write_text(json.dumps(tj, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
