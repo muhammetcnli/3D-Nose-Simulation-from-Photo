@@ -1,0 +1,9 @@
+# Sunucu (rol C). Pipeline bağımlılıkları Muhammet'in requirements.txt dosyasında.
+fastapi>=0.110
+uvicorn[standard]>=0.29
+python-multipart>=0.0.9
+pillow>=10
+pillow-heif>=0.16
+# sahte model üretimi (scripts/make_mock_head.py)
+numpy>=1.26
+trimesh>=4.0

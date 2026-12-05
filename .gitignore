@@ -1,0 +1,16 @@
+# Üretilen çıktılar ve büyük model dosyaları (ARCHITECTURE.md bölüm 9)
+out/
+assets/flame/
+*.glb
+
+# Organizasyonun verdiği geliştirme ve gizli test setleri ASLA repoya girmez
+data/*
+!data/test-biz/
+
+# Node / Python
+node_modules/
+frontend/dist/
+__pycache__/
+*.pyc
+.venv/
+venv/
