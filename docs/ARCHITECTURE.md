@@ -278,7 +278,22 @@ Bu yüzden sıra önemli değildir. Başka araç aktif değilken ağırlığı 1
 4. Renk eşitleme: her görüş için Lab uzayında, ön görüşle örtüşen texel'lerde ortalama ve std eşlenir.
 5. **v1:** ağırlıklı ortalama. **v2:** 4 seviyeli Laplacian piramit blending.
 6. Boşluklar (kafa arkası, ağız içi): önce push-pull doldurma, sonra UV adalarının kenarına 8 px dilatasyon (dikiş izi olmasın diye).
-7. `out/debug/` altına doku ve görüş başına ağırlık haritaları yazılır.
+7. **Kulak, boyun ve kafanın yanı (herkes için genel kural, `GENERIC_*`):** bu bölgelerde fit 1–2 cm kayabildiği için
+   fotoğraf kulağı model kulağına ve yanındaki kafa derisine kayık boyanıyordu (çift kulak); saç ve yaka rengi de
+   bulaşıyordu. Artık:
+   - Kulak ve boyun fotoğraftan renk almaz. Yüz kenarının ten rengiyle (kulak çevresindeki yanak texel'leri,
+     parlaklığın %50–90 dilimi: sakal, gölge ve parlama dışarıda) 10 mm yumuşak geçişle doldurulur.
+   - Kulağın 35–50 mm çevresinde, yüz maskesinin dışında kalan yerlerde fotoğraftaki ten pikselleri (seg yüz/vücut
+     derisi) kendi rengi yerine bu ten rengini verir. Saç pikselleri kendi rengini verir, kıyafet ve arka plan
+     hiç renk vermez.
+   - Yüz maskesi, alın ve kafanın tepesi değişmez. Burun texel'leri ve render'daki burun pikselleri bire bir aynıdır.
+   - Ten dolgusu düz renk değil, gölgeli: görüntüleyici dokuyu ışıksız çizdiği için düz kulak karton gibi duruyordu.
+     Önden-yukarıdan ışık (Lambert, `GENERIC_LIGHT`) × ortam gölgesi (AO, vertex başına 48 ışın, 3 cm) pişirilir;
+     yanağın gölgesine göre normalize edilir (yanak = 1), kulak kıvrımları ve çene altı okunur.
+   - Saçla kapalı kulak: kulak texel'lerinin fotoğraflarda saç görünen payı (`GENERIC_EAR_HAIR` = 0.5) aşılırsa o
+     kulak ten dolgusu almaz, fotoğraftaki saçı korur. Karar kulak başına; kulak kenarına kayan birkaç saç pikseli
+     kararı değiştirmez. Pay `report.json` → `texture.ear_hair` (ekipte 0.02–0.19).
+8. `out/debug/` altına doku ve görüş başına ağırlık haritaları yazılır.
 
 **`tools.py`**: bölüm 4'teki ağırlıkları, referans noktalarını, Python referans deformasyonunu ve testini içerir.
 
