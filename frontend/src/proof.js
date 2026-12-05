@@ -2,7 +2,7 @@
 // 10.2 Fotoğrafta sonrası: araç değerleri fotoğrafa uygulanır (sunucu: photo_warp), perdeyle karşılaştırılır.
 import * as THREE from "three";
 import { fmtNumber } from "./format.js";
-import { SLOT_TITLE } from "./upload.js";
+import { SLOT_SHORT, SLOT_TITLE } from "./upload.js";
 
 const loader = new THREE.TextureLoader();
 function loadTex(url) {
@@ -37,7 +37,7 @@ export class ProofController {
     this.els.button.disabled = !usable;
     this.els.button.title = usable ? "Modeli fotoğrafın üstünde gör" : "Bu modelde kamera bilgisi yok";
     this.els.views.innerHTML = this.views.map((v) =>
-      `<button type="button" data-proof-view="${v.name}">${SLOT_TITLE[v.name] || v.name}</button>`).join("");
+      `<button type="button" data-proof-view="${v.name}" title="${SLOT_TITLE[v.name] || v.name}">${SLOT_SHORT[v.name] || v.name}</button>`).join("");
     this.els.views.onclick = (e) => {
       const b = e.target.closest("button[data-proof-view]");
       if (b) this.show(b.dataset.proofView);

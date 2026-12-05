@@ -1,14 +1,16 @@
 // F1 + F2 (istemci tarafı): etiketli yükleme alanları, sürükle-bırak, önizleme, anlaşılır uyarılar.
 export const SLOTS = [
-  { id: "front", title: "Ön", required: true, angle: 0, hint: "Yüz kameraya dönük, nötr ifade." },
-  { id: "right45", title: "Sağ 45°", required: true, angle: 45, hint: "Başınızı kendi sağınıza yaklaşık 45° çevirin." },
-  { id: "left45", title: "Sol 45°", required: true, angle: -45, hint: "Başınızı kendi solunuza yaklaşık 45° çevirin." },
-  { id: "right90", title: "Sağ 90° (profil)", required: false, angle: 90, hint: "Başınızı tamamen sağa çevirin." },
-  { id: "left90", title: "Sol 90° (profil)", required: false, angle: -90, hint: "Başınızı tamamen sola çevirin." },
-  { id: "alt", title: "Alttan (burun altı)", required: false, basal: true, hint: "Telefonu çenenizin altına indirip yukarı doğru çekin; burun delikleri görünsün." },
-  { id: "video", title: "Video (5–10 sn)", required: false, video: true, hint: "Başınızı sağdan sola yavaşça çevirin." },
+  { id: "front", title: "Ön", short: "Ön", required: true, angle: 0, hint: "Yüz kameraya dönük, nötr ifade." },
+  { id: "right45", title: "Sağ 45°", short: "Sağ 45°", required: true, angle: 45, hint: "Başınızı kendi sağınıza yaklaşık 45° çevirin." },
+  { id: "left45", title: "Sol 45°", short: "Sol 45°", required: true, angle: -45, hint: "Başınızı kendi solunuza yaklaşık 45° çevirin." },
+  { id: "right90", title: "Sağ 90° (profil)", short: "Sağ 90°", required: false, angle: 90, hint: "Başınızı tamamen sağa çevirin." },
+  { id: "left90", title: "Sol 90° (profil)", short: "Sol 90°", required: false, angle: -90, hint: "Başınızı tamamen sola çevirin." },
+  { id: "alt", title: "Alttan (burun altı)", short: "Alttan", required: false, basal: true, hint: "Telefonu çenenizin altına indirip yukarı doğru çekin; burun delikleri görünsün." },
+  { id: "video", title: "Video (5–10 sn)", short: "Video", required: false, video: true, hint: "Başınızı sağdan sola yavaşça çevirin." },
 ];
 export const SLOT_TITLE = Object.fromEntries(SLOTS.map((s) => [s.id, s.title]));
+// Dar yerler (kanıt modu düğmeleri) için kısa etiket.
+export const SLOT_SHORT = Object.fromEntries(SLOTS.map((s) => [s.id, s.short || s.title]));
 
 // "Kisi1_Sag_45.JPG", "right90.jpg", "ön.heic", "IMG_1234.MOV" → alan kimliği ya da null
 export function guessSlot(name) {
