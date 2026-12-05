@@ -5,6 +5,8 @@ Agirliklar ve referanslar FLAME indeksinde hesaplanir, sonra flame_index ile bol
 
 Kullanim:
   python -m backend.tools --refs      sablonda referanslari bulur -> assets/flame/nose_refs.json + debug gorselleri
+  python -m backend.tools --test      sablon bas uzerinde 6 aracin testleri -> out/debug/tool_<id>.png
+  python -m backend.tools --metrics out/<kisi>   olcu tablosu + sablon kontrolu -> out/debug/presets.png
 """
 from __future__ import annotations
 
@@ -241,6 +243,149 @@ def apply_tools(verts: np.ndarray, tools: list[dict], values: dict[str, float]) 
     return out
 
 
+# ----------------------------------------------------------------------------- klinik olcumler ve sablonlar (bolum 10.1, 10.4)
+
+# frontend/src/metrics.js DEFAULT_METRICS ile ayni (tools.json -> metrics bunu verir).
+METRICS = [
+    dict(id="nasofrontal_deg", label="Alın–burun açısı", unit="°", normal=[115, 135]),
+    dict(id="nasolabial_deg", label="Burun–dudak açısı", unit="°", normal=[90, 110]),
+    dict(id="goode_ratio", label="Uç çıkıklığı oranı (Goode)", unit="", normal=[0.55, 0.6]),
+    dict(id="nasal_length_mm", label="Burun uzunluğu", unit="mm", normal=None),
+    dict(id="tip_projection_mm", label="Uç çıkıklığı", unit="mm", normal=None),
+    dict(id="alar_width_mm", label="Kanat genişliği", unit="mm", normal=None),
+    dict(id="alar_intercanthal_ratio", label="Kanat / göz arası oranı", unit="", normal=[0.9, 1.1]),
+]
+
+PRESETS = [
+    dict(id="straight_dorsum", label="Düz sırt", values={"dorsal_hump": -3}),
+    dict(id="upturned_tip", label="Kalkık uç", values={"tip_rotation": 8, "tip_projection": 1}),
+    dict(id="refined_tip", label="İnce uç", values={"tip_width": -2, "alar_base": -1.5}),
+    dict(id="natural_reduction", label="Doğal küçültme",
+         values={"dorsal_hump": -2, "tip_projection": -1, "tip_rotation": 3, "tip_width": -1,
+                 "alar_base": -1.5, "dorsum_width": -0.5}),
+]
+
+
+def _angle_yz(at: np.ndarray, p: np.ndarray, q: np.ndarray) -> float:
+    """at noktasinda (p - at) ile (q - at) arasindaki aci, YZ duzleminde (x yok sayilir), derece."""
+    u, w = (p - at)[1:], (q - at)[1:]
+    c = float(u @ w) / (float(np.linalg.norm(u) * np.linalg.norm(w)) or 1.0)
+    return float(np.degrees(np.arccos(np.clip(c, -1.0, 1.0))))
+
+
+def compute_metrics(verts: np.ndarray, ref_vertex: dict[str, int]) -> dict[str, float]:
+    """7 klinik olcu (bolum 10.1). verts: (Ng,3) GLB vertex'leri (deforme edilmis olabilir), metre.
+
+    frontend/src/metrics.js computeMetrics() ile ayni formul: ikisi ayni mesh icin 0.1 birim icinde ayni.
+    """
+    P = {k: np.asarray(verts[i], np.float64) for k, i in ref_vertex.items()}
+    has = lambda *ks: all(k in P for k in ks)  # noqa: E731
+    m: dict[str, float] = {}
+    if has("glabella", "nasion", "pronasale"):
+        m["nasofrontal_deg"] = _angle_yz(P["nasion"], P["glabella"], P["pronasale"])
+    if has("columella", "subnasale", "labrale_sup"):
+        m["nasolabial_deg"] = _angle_yz(P["subnasale"], P["columella"], P["labrale_sup"])
+    if has("pronasale", "nasion"):
+        m["nasal_length_mm"] = float(np.linalg.norm(P["pronasale"] - P["nasion"])) / MM
+    if has("pronasale", "alar_crease_l", "alar_crease_r"):
+        ac = (P["alar_crease_l"] + P["alar_crease_r"]) / 2
+        m["tip_projection_mm"] = float(P["pronasale"][2] - ac[2]) / MM
+        if m.get("nasal_length_mm"):
+            m["goode_ratio"] = m["tip_projection_mm"] / m["nasal_length_mm"]
+    if has("alar_l", "alar_r"):
+        m["alar_width_mm"] = float(np.linalg.norm(P["alar_l"] - P["alar_r"])) / MM
+        if has("en_l", "en_r"):
+            m["alar_intercanthal_ratio"] = m["alar_width_mm"] / (float(np.linalg.norm(P["en_l"] - P["en_r"])) / MM)
+    return m
+
+
+def load_output(out_dir: str) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict]:
+    """out/<kisi>: model.glb (vertex, yuz, uv, doku RGB) ve tools.json. GLB vertex sirasi korunur (process=False)."""
+    from pathlib import Path
+
+    import trimesh
+    d = Path(out_dir)
+    d = d if d.is_absolute() else config.ROOT / d
+    tj = json.loads((d / "tools.json").read_text(encoding="utf-8"))
+    mesh = trimesh.load(d / "model.glb", force="mesh", process=False)
+    if len(mesh.vertices) != tj["vertex_count"]:
+        raise RuntimeError(f"GLB vertex {len(mesh.vertices)} != tools.json {tj['vertex_count']}")
+    tex = np.asarray(mesh.visual.material.baseColorTexture.convert("RGB"))
+    return (np.asarray(mesh.vertices, np.float64), np.asarray(mesh.faces, np.int64),
+            np.asarray(mesh.visual.uv, np.float64), tex, tj)
+
+
+# Her sablonda beklenen degisim yonu: (olcu, +1 artmali / -1 azalmali / 0 ~sabit kalmali)
+PRESET_EXPECT = {
+    "straight_dorsum": [("tip_projection_mm", 0), ("alar_width_mm", 0)],
+    # Uc subnasale etrafinda yukari donunce geri de gelir: cikiklik azalir, burun kisalir.
+    "upturned_tip": [("nasolabial_deg", +1), ("nasal_length_mm", -1)],
+    "refined_tip": [("alar_width_mm", -1), ("nasal_length_mm", 0)],
+    "natural_reduction": [("tip_projection_mm", -1), ("alar_width_mm", -1), ("nasolabial_deg", +1)],
+}
+
+
+def metrics_report(verts: np.ndarray, tj: dict) -> bool:
+    """Olcu tablosu: once + her sablondan sonra. Beklenen yonleri kontrol eder."""
+    base = compute_metrics(verts, tj["ref_vertex"])
+    rows = {"once": base}
+    for p in tj["presets"]:
+        rows[p["id"]] = compute_metrics(apply_tools(verts, tj["tools"], p["values"]), tj["ref_vertex"])
+    print(f"  {'olcu':26s}" + "".join(f"{k:>19s}" for k in rows) + "   normal")
+    for md in tj["metrics"]:
+        k = md["id"]
+        cells = [f"{rows['once'][k]:19.3f}"] + [f"{rows[p][k] - base[k]:+19.3f}" for p in list(rows)[1:]]
+        rng = md["normal"]
+        flag = "" if rng is None else ("  ok" if rng[0] <= base[k] <= rng[1] else "  aralik disi")
+        print(f"  {k:26s}" + "".join(cells) + f"   {rng}{flag}")
+    print("  (ilk sutun mutlak deger, digerleri sablon sonrasi fark)")
+    ok = True
+    for pid, checks in PRESET_EXPECT.items():
+        if pid not in rows:
+            continue
+        for k, sgn in checks:
+            dlt = rows[pid][k] - base[k]
+            if sgn == 0:                                   # sabit: olcum gurultusunden kucuk
+                good = abs(dlt) < (0.05 if k.endswith("_ratio") else 0.2)
+            else:                                          # yon: gurultu esiginin ustunde dogru isaret
+                good = dlt * sgn > (0.01 if k.endswith("_ratio") else 0.1)
+            ok &= good
+            word = {0: "sabit", 1: "artmali", -1: "azalmali"}[sgn]
+            print(f"  {'OK ' if good else 'HATA'} {pid:18s} {k:24s} {word:9s} fark {dlt:+.3f}")
+    nl = base.get("nasolabial_deg", 0)
+    if not 80 <= nl <= 120:
+        # Hata sayilmaz: burun alti profili fit'te 3-5 mm sapabiliyor (nose.py profil kaybi bunu duzeltir).
+        print(f"  UYARI: nazolabial aci {nl:.1f} derece, 80-120 disinda: burun alti profili ya da referans"
+              " noktasi kontrol edilmeli (out/debug/presets.png, right90)")
+    return ok
+
+
+def draw_presets(verts: np.ndarray, faces: np.ndarray, uv: np.ndarray, tex: np.ndarray, tj: dict) -> None:
+    """out/debug/presets.png: satirlar orijinal + her sablon, sutunlar right90 / front / bottom (burun yakin plan)."""
+    import cv2
+
+    from backend import render
+    from backend.imio import imwrite
+    size, crop = 1200, 380
+    views = ("right90", "front", "bottom")
+    rows = [("orijinal", {})] + [(p["label"], p["values"]) for p in tj["presets"]]
+    out_rows = []
+    for label, values in rows:
+        v1 = apply_tools(verts, tj["tools"], values)
+        tiles = []
+        for vw in views:
+            img = render.render_textured(v1, faces, uv, faces, tex, vw, size)
+            c = render.project(np.asarray([tj["refs"]["pronasale"]]), render.camera(vw, size))[0]
+            x0 = int(np.clip(c[0] - crop / 2, 0, size - crop))
+            y0 = int(np.clip(c[1] - crop / 2, 0, size - crop))
+            tile = np.ascontiguousarray(img[y0:y0 + crop, x0:x0 + crop])
+            cv2.putText(tile, f"{label} | {vw}", (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 0), 2, cv2.LINE_AA)
+            cv2.putText(tile, f"{label} | {vw}", (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1, cv2.LINE_AA)
+            tiles.append(tile)
+        out_rows.append(np.concatenate(tiles, 1))
+    imwrite(config.DEBUG / "presets.png", np.concatenate(out_rows, 0))
+
+
 # ----------------------------------------------------------------------------- testler
 
 def _tri_stretch(v0: np.ndarray, v1: np.ndarray, faces: np.ndarray) -> np.ndarray:
@@ -393,7 +538,15 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Burun araclari")
     ap.add_argument("--refs", action="store_true", help="sablonda referanslari bul ve kaydet")
     ap.add_argument("--test", action="store_true", help="sablon bas uzerinde arac testleri")
+    ap.add_argument("--metrics", metavar="OUT_DIR", help="out/<kisi>: olcu tablosu, sablon kontrolu, debug/presets.png")
     args = ap.parse_args()
+    if args.metrics:
+        verts, faces, uv, tex, tj = load_output(args.metrics)
+        ok = metrics_report(verts, tj)
+        draw_presets(verts, faces, uv, tex, tj)
+        print(f"debug: {config.DEBUG / 'presets.png'}")
+        print("SONUC:", "olculer ve sablonlar tamam" if ok else "HATALI kontrol var")
+        raise SystemExit(0 if ok else 1)
     v, f, masks = load_template()
     if args.test:
         from backend.export import load_uv, tools_json
