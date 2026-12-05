@@ -51,6 +51,22 @@ def _preprocessor():
     return _pre
 
 
+def save_full_res(pr, job_dir: Path) -> None:
+    """views/<ad>_full.jpg: fotografin EXIF'e gore dondurulmus tam cozunurluklu hali (doku rengi buradan
+    orneklenir; fit ve maskeler 1600 px'lik kopyada kalir). Yalniz kucultulmus gorusler icin; hata isi durdurmaz."""
+    from backend import config
+    from backend.imio import imwrite
+    from backend.preprocess import load_image
+    for n, v in pr.views.items():
+        try:
+            full, _ = load_image(v.source, max_side=10 ** 6)
+            if full.shape[1] > 1.05 * v.image.shape[1]:
+                imwrite(job_dir / "views" / f"{n}_full.jpg", cv2.cvtColor(full, cv2.COLOR_RGB2BGR),
+                        [cv2.IMWRITE_JPEG_QUALITY, config.FULL_RES_JPEG_Q])
+        except Exception as e:                               # noqa: BLE001
+            print(f"[pipeline] {n}: tam cozunurluklu kopya yazilamadi ({type(e).__name__}: {e})")
+
+
 def run(job_dir: str, images: dict[str, str], progress_cb) -> dict:
     from backend import export
     from backend.fit import fit, save_fit
@@ -94,6 +110,7 @@ def run(job_dir: str, images: dict[str, str], progress_cb) -> dict:
     paths = save_views(pr, job_dir)
     for n, v in pr.views.items():
         imwrite(job_dir / "views" / f"{n}.jpg", cv2.cvtColor(v.image, cv2.COLOR_RGB2BGR))
+    save_full_res(pr, job_dir)
 
     # ---- 2) fit
     step("fit")

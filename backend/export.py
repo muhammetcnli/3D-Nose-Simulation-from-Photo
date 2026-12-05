@@ -25,6 +25,33 @@ def load_uv() -> dict:
     return {k: d[k] for k in d.files}
 
 
+_RASTER: dict = {}
+
+
+def uv_raster(uvd: dict, size: int) -> dict:
+    """Ayni UV duzeni, baska doku boyutu icin texel rasteri. assets/flame/uv_<size>.npz'de onbellek (ilk sefer
+    birkac sn); uv.npz yeniden uretilirse imza tutmaz ve yeniden hesaplanir."""
+    if int(uvd["tex_size"]) == size:
+        return uvd
+    sig = float(np.abs(uvd["uv"]).sum()) + len(uvd["faces_uv"])
+    key = (size, sig)
+    if key not in _RASTER:
+        path = config.UV_NPZ.with_name(f"uv_{size}.npz")
+        fid = bary = None
+        if path.exists():
+            d = np.load(path)
+            if int(d["tex_size"]) == size and abs(float(d["uv_sig"]) - sig) < 1e-6 * max(sig, 1.0):
+                fid, bary = d["face_id"], d["bary"]
+        if fid is None:
+            from backend.uv import rasterize
+            fid, bary = rasterize(uvd["uv"], uvd["faces_uv"], size)
+            np.savez(path, tex_size=np.int32(size), face_id=fid, bary=bary, uv_sig=np.float64(sig))
+        _RASTER.clear()
+        _RASTER[key] = (fid, bary)
+    fid, bary = _RASTER[key]
+    return dict(uvd, tex_size=np.int32(size), face_id=fid, bary=bary)
+
+
 def write_glb(path: Path, verts: np.ndarray, uvd: dict, texture_rgb: np.ndarray) -> int:
     """FLAME vertex'leri (5023,3) -> dikislerde bolunmus GLB. Donus: GLB vertex sayisi (Ng)."""
     vg = np.asarray(verts, np.float32)[uvd["flame_index"]]
@@ -95,8 +122,9 @@ def run(fit_dir: Path, out_dir: Path | None = None) -> dict:
     verts = fit["vertices"].astype(np.float64)
     faces = fit["faces"].astype(np.int64)
     t1 = time.perf_counter()
+    views = texture.views_from_fit(fit)
     try:
-        tex, info = texture.bake_views(verts, faces, uvd, texture.views_from_fit(fit), debug=False)
+        tex, info = texture.bake_views(verts, faces, uvd, views, debug=False)
         report["texture"] = {"seen": round(info["seen"], 4),
                              "coverage": {k: round(c, 4) for k, c in info["coverage"].items()},
                              "agreement": {k: round(a, 3) for k, a in info["agreement"].items()},
@@ -104,11 +132,24 @@ def run(fit_dir: Path, out_dir: Path | None = None) -> dict:
                              "gain": info.get("gain", {})}
         if "ear_hair" in info:                              # kulak basina sac payi (> 0.5: sacla kapali, ten dolgusu yok)
             report["texture"]["ear_hair"] = info["ear_hair"]
+        for q in ("ear_align", "ear_photo"):                # 90 derece fotograftan hizalanip boyanan kulaklar
+            if q in info:
+                report["texture"][q] = info[q]
         for k, f in info["view_factor"].items():
             if f < 0.5:
                 report["warnings"].append(
                     f"{VIEW_TR.get(k, k)} fotoğraf modele iyi oturmadı; yüzün yanlış renk almaması için dokuda "
                     + ("kullanılmadı." if f == 0 else "az kullanıldı."))
+        if config.TEX_DETAIL_SIZE and config.TEX_DETAIL_SIZE > tex.shape[0]:
+            td = time.perf_counter()
+            try:                                            # ince ayrinti basarisizsa 2048'lik doku kalir
+                tex = texture.add_detail(tex, info, verts, faces, uv_raster(uvd, config.TEX_DETAIL_SIZE), views)
+                report["texture"]["detail_size"] = int(tex.shape[0])
+                report["texture"]["full_res_views"] = [v["name"] for v in views if v.get("image_hr") is not None]
+            except Exception as e:                          # noqa: BLE001
+                report["fallbacks"].append("texture_detail")
+                print(f"[export] ince ayrinti eklenemedi, 2048 doku kullanildi: {type(e).__name__}: {e}")
+            report["timings_detail_s"] = round(time.perf_counter() - td, 3)
     except Exception as e:                                  # Kisi 1 asla cokmez: duz ten rengi
         S = int(uvd["tex_size"])
         tex = np.empty((S, S, 3), np.uint8)

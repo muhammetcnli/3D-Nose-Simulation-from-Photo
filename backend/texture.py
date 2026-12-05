@@ -112,10 +112,17 @@ VIEW_ORDER = ("front", "right45", "left45", "right90", "left90", "alt")
 # burun deligi yok gibi). Delik ici, burun vertex'lerinin ortam kapanmasiyla (1.2 cm icinde carpan isin payi)
 # bulunur: 3 kiside delik ici >= 0.7, kanat kivrimi <= 0.4. Gorulmeyen kismi koyu tene boyanir; fotografin iyi
 # gordugu kisim (alttan fotograf) kendi rengini korur.
-NOSTRIL_AO = (0.45, 0.75)     # kapanma: alt esikte 0, ust esikte tam delik ici
-NOSTRIL_AO_RAYS, NOSTRIL_AO_DIST = 96, 0.012
+# Delik ici tek renk koyu leke degil: burnun saglam ten rengi derinlige gore yumusak bir gradyanla koyulasir
+# (delik agzindaki ic duvar NOSTRIL_SHADE[0], en derin NOSTRIL_SHADE[1]); gecis NOSTRIL_AO ile yumusak.
+NOSTRIL_AO = (0.40, 0.60)     # kapanma: alt esikte koyulasma baslar, ust esikte tam
+# Delik agzi FLAME'de ~11 koseli: karartma payi doku uzayinda NOSTRIL_SOFT_MM ile yumusatilir (cokgen kenar yerine
+# yumusak kenar). AO delik icinde hep ~0.9, derinlik vermez: derinlik = delik ici alaninin daha genis yumusatilmisi
+# (NOSTRIL_DEPTH_SOFT_MM), merkezde 1, kenara dogru azalir -> alttan bakista merkez koyu, kenarlar acik.
+NOSTRIL_SOFT_MM, NOSTRIL_DEPTH_SOFT_MM = 0.8, 1.6
+NOSTRIL_DEPTH = (0.35, 0.75)  # yumusatilmis delik ici payi: bu aralikta agiz -> en derin
+NOSTRIL_SHADE = (0.65, 0.25)  # ten rengi carpani: delik agzi -> en derin
+NOSTRIL_AO_RAYS, NOSTRIL_AO_DIST, NOSTRIL_AO_CAND = 64, 0.012, 0.3
 NOSTRIL_SEEN = 0.15           # texel agirligi (~cos^3) bunun ustundeyse fotograf rengi tam korunur
-NOSTRIL_DARK = 0.22           # delik ici rengi = medyan ten rengi x bu
 
 
 # ----------------------------------------------------------------------------- yardimcilar
@@ -133,6 +140,15 @@ def load_fit(fit_path: Path) -> dict:
         p = Path(str(p))
         return p if p.is_absolute() else root / p
     fit["images"] = [cv2.cvtColor(imread(resolve(p)), cv2.COLOR_BGR2RGB) for p in fit["image_paths"]]
+    # tam cozunurluklu kopya (pipeline views/<ad>_full.jpg yazar): yalniz renk ornekleme, yoksa None
+    fit["images_hr"] = []
+    for p, img in zip(fit["image_paths"], fit["images"]):
+        q = resolve(p)
+        q = q.with_name(q.stem + "_full.jpg")
+        hr = cv2.cvtColor(imread(q), cv2.COLOR_BGR2RGB) if q.is_file() else None
+        if hr is not None and abs(hr.shape[0] / hr.shape[1] - img.shape[0] / img.shape[1]) > 0.01:
+            hr = None                                        # en-boy uyusmuyorsa (kirpma vb.) guvenme
+        fit["images_hr"].append(hr)
     fit["masks"] = [imread(resolve(p), cv2.IMREAD_GRAYSCALE) for p in fit["face_masks"]]
     if "person_masks" in fit:
         fit["person"] = [imread(resolve(p), cv2.IMREAD_GRAYSCALE) for p in fit["person_masks"]]
@@ -228,6 +244,7 @@ def bake(fit_npz_path: str | Path, debug: bool = False) -> np.ndarray:
 FILL_SCREEN = 1e-4    # harmonik dolguda ortalama rengine cekme (gorulen vertex'i olmayan bilesenler icin)
 
 
+@functools.lru_cache(maxsize=1)
 @functools.lru_cache(maxsize=1)
 def inner_mouth_faces() -> np.ndarray:
     """(F,) bool: agiz ici ve dudak temas yuzeyi ucgenleri. Fotograftan renk almazlar, dudak renginden
@@ -332,13 +349,15 @@ def hair_detail(tex: np.ndarray, rr: np.ndarray, cc: np.ndarray, tri: np.ndarray
                 conf: np.ndarray, keep: np.ndarray) -> np.ndarray:
     """Dolguyla boyanan sac texel'lerine, iyi gorulen sactan alinan parlaklik detayi (UV'de dosenmis yama)."""
     S = tex.shape[0]
+    sz = S / 2048.0                                            # sabitler 2048'lik doku icin
     sc = np.zeros(int(tri.max()) + 1)
     sc[flame_mask("scalp")] = 1.0
     scalp_t = (sc[tri] * b).sum(1) * keep                      # kulak / boyun dolgusu haric
     good = np.zeros((S, S), np.float32)
     good[rr, cc] = (scalp_t > 0.9) & (conf > 0.75)
     h = None
-    for P in (HAIR_DETAIL_PATCH, HAIR_DETAIL_PATCH // 2, HAIR_DETAIL_PATCH // 4):   # tamamen sacla dolu yama
+    P0 = int(round(HAIR_DETAIL_PATCH * sz))
+    for P in (P0, P0 // 2, P0 // 4):                           # tamamen sacla dolu yama
         dens = cv2.boxFilter(good, -1, (P, P))
         q = P // 2
         dens[:q], dens[-q:], dens[:, :q], dens[:, -q:] = 0, 0, 0, 0
@@ -349,8 +368,9 @@ def hair_detail(tex: np.ndarray, rr: np.ndarray, cc: np.ndarray, tri: np.ndarray
     if h is None:
         return tex
     lum = tex.mean(2)
-    k = int(6 * HAIR_DETAIL_SIGMA) | 1
-    hp = lum - cv2.GaussianBlur(lum, (k, k), HAIR_DETAIL_SIGMA)
+    sig = HAIR_DETAIL_SIGMA * sz
+    k = int(6 * sig) | 1
+    hp = lum - cv2.GaussianBlur(lum, (k, k), sig)
     patch = hp[cy - h:cy + h, cx - h:cx + h] * good[cy - h:cy + h, cx - h:cx + h]
     D = np.tile(patch, (S // patch.shape[0] + 1, S // patch.shape[1] + 1))[:S, :S]
     a = np.clip(1.0 - conf, 0.0, 1.0) * scalp_t * HAIR_DETAIL_GAIN
@@ -359,21 +379,392 @@ def hair_detail(tex: np.ndarray, rr: np.ndarray, cc: np.ndarray, tri: np.ndarray
     return out
 
 
-def nostril_cavity(scene, verts: np.ndarray, vn: np.ndarray, tri: np.ndarray, b: np.ndarray,
-                   nose_idx: np.ndarray) -> np.ndarray:
-    """Texel basina burun deligi ici payi (0..1): burun vertex'lerinin ortam kapanmasi, NOSTRIL_AO ile yumusak."""
-    rng = np.random.default_rng(0)                              # tekrarlanabilir
-    nv = np.repeat(vn[nose_idx], NOSTRIL_AO_RAYS, 0)
+def _ao(scene, pts: np.ndarray, nrm: np.ndarray, k: int, dist: float) -> np.ndarray:
+    """Noktalarda ortam kapanmasi (dist icinde carpan isin payi). Yonler her noktada ayni (Fibonacci, kosinus
+    agirlikli yarikure): sonuc konumun puruzsuz fonksiyonu, benek yok."""
+    i = np.arange(k) + 0.5
+    r, phi = np.sqrt(i / k), i * np.pi * (3.0 - np.sqrt(5.0))
+    loc = np.stack([r * np.cos(phi), r * np.sin(phi), np.sqrt(1.0 - i / k)], 1)
+    n = nrm / np.maximum(np.linalg.norm(nrm, axis=1, keepdims=True), 1e-12)
+    a = np.where(np.abs(n[:, :1]) < 0.9, np.array([[1.0, 0.0, 0.0]]), np.array([[0.0, 1.0, 0.0]]))
+    tg = np.cross(n, a)
+    tg /= np.maximum(np.linalg.norm(tg, axis=1, keepdims=True), 1e-12)
+    bt = np.cross(n, tg)
+    out = np.zeros(len(pts))
+    step = max(1, 2_000_000 // k)
+    for s in range(0, len(pts), step):                            # bellek: parca basina ~2M isin
+        e = slice(s, s + step)
+        d = loc[None, :, :1] * tg[e, None] + loc[None, :, 1:2] * bt[e, None] + loc[None, :, 2:] * n[e, None]
+        org = np.repeat((pts[e] + n[e] * 3e-4)[:, None], k, 1)
+        th = scene.cast_rays(o3d.core.Tensor(np.concatenate([org, d], -1).reshape(-1, 6).astype(np.float32)))
+        out[e] = (th["t_hit"].numpy() < dist).reshape(-1, k).mean(1)
+    return out
+
+
+def nostril_ao(scene, verts: np.ndarray, vn: np.ndarray, tri: np.ndarray, P: np.ndarray, N: np.ndarray,
+               nose_idx: np.ndarray) -> np.ndarray:
+    """Burun deligi cevresinde texel basina ortam kapanmasi (0..1), digerleri 0.
+
+    Eskiden AO vertex'te hesaplanip ucgende dogrusal dagitiliyordu: koyu bolge alttan bakista kenarlari ucgenleri
+    izleyen keskin cokgen leke gibiydi. Texel basina AO girintinin gercek seklini izler. Hiz: once vertex'lerde
+    (ucuz), yalniz ucgeninde kapanma NOSTRIL_AO_CAND'i asan texel'lerde texel basina."""
+    av = np.zeros(len(verts))
+    av[nose_idx] = _ao(scene, verts[nose_idx], vn[nose_idx], NOSTRIL_AO_RAYS, NOSTRIL_AO_DIST)
+    cand = np.flatnonzero(av[tri].max(1) > NOSTRIL_AO_CAND)
+    out = np.zeros(len(P))
+    if len(cand):
+        out[cand] = _ao(scene, P[cand], N[cand], NOSTRIL_AO_RAYS, NOSTRIL_AO_DIST)
+    return out
+
+
+# Kulak fotografi: FLAME kulagi yuz landmark'larindan cikar, gercek kulaktan 1-3 cm kayik olabilir (Salih iki kulak
+# ~2.3 cm, Muhammet sol 3 cm asagida; yuz ve burun konturu ayni fotografta tam oturuyor). Hizasiz boyama hayalet
+# kulak yapiyordu, kulaklar bu yuzden duz ten rengine boyaniyordu (bej, plastik). Simdi her 90 derece gorus icin
+# fotograftaki kulak model kulagina 2B benzerlik donusumuyle (olcek x aci x oteleme taramasi) hizalanir:
+#   skor = NCC(model kulaginin golgeli cizimi, fotograf; ikisi de yuksek gecirgen)
+#          + EAR_INSIDE_W x (kulak ici yuz derisi payi - serbest kenar disi yuz derisi payi)
+#          - EAR_CHAMFER_W x (serbest kenarin (heliks; arkasi daha derin) fotograftaki yuz derisi sinirina uzakligi)
+# Guven esigini gecen kulak o gorusun fotografindan, donusumle kaydirilmis noktalardan boyanir (kulagin cevresinde
+# EAR_ZONE icinde donusum yumusakca sifira iner, dikis yok). Fotografin egik gordugu / gormedigi kulak texel'leri
+# genel kurala kalir ama ten rengi fotograftaki kulagin medyan rengi olur. Esigi gecmeyen kulak eskisi gibi.
+EAR_PHOTO = True
+EAR_SCALES = tuple(np.round(np.arange(0.85, 1.2001, 0.05), 3))
+EAR_ANGLES = (-10, -5, 0, 5, 10)
+EAR_SEARCH = 0.8          # arama yaricapi (kulak boyu kati)
+EAR_INSIDE_W, EAR_CHAMFER_W = 0.2, 1.0
+EAR_MIN_NCC, EAR_MAX_CHAMFER = 0.15, 0.22
+EAR_MIN_SKIN, EAR_MIN_LUM = 0.8, 0.72  # hizalanan kulak ici: ten payi, parlaklik / yuz derisi (sakal, sac reddi)
+EAR_ZONE = 0.012          # m: kulak maskesinden bu uzaklikta hizalama ve boyama biter
+EAR_W0 = 0.12             # gorus agirligi (cos^3) bunun ustunde fotograf tam; daha egik bakista ton dolgusu
+EAR_MIN_COS = 0.25        # daha egik bakis (suner) kulaga hic aktarilmaz
+EAR_HAIR_GAP = 3          # px: sac sinirina bu kadar yakin piksel kulaga aktarilmaz (sac rengi tasmasin)
+# Sol-sag yansitma. UV haritasi simetrik degil (yuz LSCM, kulaklar ayri xatlas adalari): u -> 1-u kulagi kulaga
+# goturmez. Yansima 3B'de: texel noktasi FLAME sablonunun simetrik vertex eslemesiyle (x -> -x) karsi tarafa
+# tasinir, oradaki dokunun rengi ve guveni okunur. Zayif gorulen texel, karsi tarafi iyi goruluyorsa ondan
+# tamamlanir: pay = bolge x karsi guven x (1 - kendi guveni). Iyi gorulen gercek doku hic degismez.
+# Bolgeler: kulaklar (+EAR_ZONE; hizalanamayan / sacla kapali / yandan gorulmeyen kulak karsi kulaktan) ve burun
+# tabani (kolumella, kanat tabani, delik cevresi; tek tarafin golgesi asimetri yapmasin).
+MIRROR = True
+BASAL_COS = 0.35          # burun tabaninda daha egik fotograf ornegi kullanilmaz (suner), dolgu + yansima tamamlar
+BASAL_NY = (0.2, 0.4)     # texel normalinin asagi bileseni: bu aralikta yumusakca burun tabani sayilir
+EAR_SEARCH_SCALE = 0.5    # tarama bu olcekli goruntude
+
+
+def _hp(x: np.ndarray, s1: float = 1.5, s2: float = 10.0) -> np.ndarray:
+    return cv2.GaussianBlur(x, (0, 0), s1) - cv2.GaussianBlur(x, (0, 0), s2)
+
+
+def ear_align(scene, verts: np.ndarray, faces: np.ndarray, vn: np.ndarray, v: dict,
+              f: float = EAR_SEARCH_SCALE) -> dict | None:
+    """90 derece gorus v'de kameraya bakan kulak icin 2B benzerlik donusumu (v['image'] piksel koordinati):
+    model kulaginin izdusumu p -> fotograftaki kulak A p + c. Tarama f olcekli goruntude (hiz; 1600 px'te ~2 px).
+    Donus: {ear, A, c, ncc, chamfer, scale, angle, ok} ya da None."""
+    K = np.asarray(v["K"], np.float64).copy()
+    K[:2] *= f                                                    # kenar orijinli piksel: u_f = f u
+    H, W = v["image"].shape[:2]
+    sz = (max(int(round(W * f)), 1), max(int(round(H * f)), 1))
+    vh = {"R": v["R"], "t": v["t"], "K": K, "image": cv2.resize(v["image"], sz, interpolation=cv2.INTER_AREA),
+          "seg": cv2.resize(v["seg"], sz, interpolation=cv2.INTER_NEAREST),
+          "mask": cv2.resize(v["mask"], sz, interpolation=cv2.INTER_NEAREST)}
+    al = _ear_align(scene, verts, faces, vn, vh, f)
+    if al is not None:
+        al["c"] = al["c"] / f
+    return al
+
+
+def _ear_align(scene, verts: np.ndarray, faces: np.ndarray, vn: np.ndarray, v: dict, f: float) -> dict | None:
+    R, t, K = (np.asarray(v[q], np.float64) for q in ("R", "t", "K"))
+    H, W = v["image"].shape[:2]
+    ear = min(("left_ear", "right_ear"), key=lambda k: (verts[flame_mask(k)].mean(0) @ R.T + t)[2])
+    xc = verts[flame_mask(ear)] @ R.T + t
+    pu = np.stack([K[0, 0] * xc[:, 0] / xc[:, 2] + K[0, 2], K[1, 1] * xc[:, 1] / xc[:, 2] + K[1, 2]], 1)
+    eh = float(np.ptp(pu[:, 1]))
+    if eh < 40 * f:
+        return None
+    pad, sr = int(0.25 * eh), int(EAR_SEARCH * eh)
+    m = pad + sr
+    wx0, wy0 = max(int(pu[:, 0].min()) - m, 0), max(int(pu[:, 1].min()) - m, 0)
+    wx1, wy1 = min(int(pu[:, 0].max()) + m, W), min(int(pu[:, 1].max()) + m, H)
+    ww, wh = wx1 - wx0, wy1 - wy0
+    jj, ii = np.meshgrid(np.arange(wx0, wx1) + 0.5, np.arange(wy0, wy1) + 0.5)
+    d = (np.stack([jj, ii, np.ones_like(ii)], -1).reshape(-1, 3) @ np.linalg.inv(K).T) @ R
+    d /= np.linalg.norm(d, axis=1, keepdims=True)
+    C = -R.T @ t
+    hit = scene.cast_rays(o3d.core.Tensor(np.concatenate([np.broadcast_to(C, d.shape), d], 1).astype(np.float32)))
+    fid = hit["primitive_ids"].numpy().astype(np.int64)
+    ok = fid != o3d.t.geometry.RaycastingScene.INVALID_ID
+    fs = np.where(ok, fid, 0)
+    uvb = hit["primitive_uvs"].numpy()
+    b = np.stack([1 - uvb[:, 0] - uvb[:, 1], uvb[:, 0], uvb[:, 1]], 1)
+    # golgeli cizim: kameradan isik (Lambert) x kulak vertex'lerinin AO'su
+    idx = flame_mask(ear)
+    rng = np.random.default_rng(0)
+    nr = GENERIC_AO_RAYS
+    nv = np.repeat(vn[idx], nr, 0)
     r = rng.normal(size=nv.shape)
-    d = nv + r / np.maximum(np.linalg.norm(r, axis=1, keepdims=True), 1e-12)   # kosinus agirlikli yarikure
-    d /= np.maximum(np.linalg.norm(d, axis=1, keepdims=True), 1e-12)
-    org = np.repeat(verts[nose_idx], NOSTRIL_AO_RAYS, 0) + nv * 3e-4
-    th = scene.cast_rays(o3d.core.Tensor(np.concatenate([org, d], 1).astype(np.float32)))["t_hit"].numpy()
-    ao = (th < NOSTRIL_AO_DIST).reshape(len(nose_idx), NOSTRIL_AO_RAYS).mean(1)
-    c = np.clip((ao - NOSTRIL_AO[0]) / (NOSTRIL_AO[1] - NOSTRIL_AO[0]), 0.0, 1.0)
-    cv = np.zeros(len(verts))
-    cv[nose_idx] = c * c * (3 - 2 * c)
-    return (cv[tri] * b).sum(1)
+    dr = nv + r / np.maximum(np.linalg.norm(r, axis=1, keepdims=True), 1e-12)
+    dr /= np.maximum(np.linalg.norm(dr, axis=1, keepdims=True), 1e-12)
+    org = np.repeat(verts[idx], nr, 0) + nv * 5e-4
+    th = scene.cast_rays(o3d.core.Tensor(np.concatenate([org, dr], 1).astype(np.float32)))["t_hit"].numpy()
+    ao = np.ones(len(verts))
+    ao[idx] = 1.0 - (th < GENERIC_AO_DIST).reshape(len(idx), nr).mean(1)
+    Np = (vn[faces[fs]] * b[:, :, None]).sum(1)
+    Np /= np.maximum(np.linalg.norm(Np, axis=1, keepdims=True), 1e-12)
+    lam = np.clip(-(Np * d).sum(1), 0.0, 1.0)
+    shade = np.where(ok, (0.3 + 0.7 * lam) * (ao[faces[fs]] * b).sum(1), 0.0).reshape(wh, ww).astype(np.float32)
+    earf = np.zeros(len(faces), bool)
+    earf[np.isin(faces, idx).all(1)] = True
+    em = (ok & earf[fs]).reshape(wh, ww)
+    if em.sum() < 500 * f * f:
+        return None
+    dep = np.where(ok, hit["t_hit"].numpy(), 10.0).reshape(wh, ww).astype(np.float32)
+    ys, xs = np.nonzero(em)
+    r1, r2 = max(int(0.04 * eh), 2), max(int(0.15 * eh), 6)
+    sq = lambda n: np.ones((2 * n + 1, 2 * n + 1), np.uint8)              # noqa: E731
+    em8 = em.astype(np.uint8)
+    near = cv2.dilate(np.where(em, dep, 0.0).astype(np.float32), sq(r2))
+    ring = (cv2.dilate(em8, sq(r2)) > 0) & ~(cv2.dilate(em8, sq(r1)) > 0) & (dep > near + 0.004)
+    rim = em & (cv2.dilate(ring.astype(np.uint8), sq(r1 + 1)) > 0)       # serbest kenar (kulak tarafi)
+    if rim.sum() < 20 * f:
+        return None
+    ty0, ty1 = max(ys.min() - pad, 0), min(ys.max() + pad, wh)
+    tx0, tx1 = max(xs.min() - pad, 0), min(xs.max() + pad, ww)
+    crop = lambda a: a[ty0:ty1, tx0:tx1].astype(np.float32)               # noqa: E731
+    hs = (1.5 * f, 10.0 * f)                                              # yuksek gecirgen (1600 px'te 1.5 / 10 px)
+    T, Tm = crop(_hp(shade, *hs)), crop(cv2.dilate(em8, sq(max(int(round(4 * f)), 1))))
+    Ti, Tr, Tc = crop(cv2.erode(em8, sq(r1))), crop(ring), crop(rim)
+    gray = cv2.cvtColor(v["image"][wy0:wy1, wx0:wx1], cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
+    I = _hp(gray, *hs)
+    sk8 = (v["seg"][wy0:wy1, wx0:wx1] == SEG_FACE).astype(np.uint8)
+    skin = sk8.astype(np.float32)
+    bnd = cv2.dilate(sk8, sq(1)) != cv2.erode(sk8, sq(1))
+    tau = float(0.12 * eh)
+    Dt = (np.minimum(cv2.distanceTransform((~bnd).astype(np.uint8), cv2.DIST_L2, 5), tau) / tau).astype(np.float32)
+    ctr = (float(xs.mean() - tx0), float(ys.mean() - ty0))
+    sz = (T.shape[1], T.shape[0])
+    best = None
+    for s in EAR_SCALES:
+        for a in EAR_ANGLES:
+            M = cv2.getRotationMatrix2D(ctr, a, s)
+            wp = lambda x, fl=cv2.INTER_LINEAR: cv2.warpAffine(x, M, sz, flags=fl)   # noqa: E731
+            Tw, Mw = wp(T), wp(Tm)
+            Iw_, Rw_, Cw_ = (wp(x, cv2.INTER_NEAREST) for x in (Ti, Tr, Tc))
+            if Mw.sum() < 100 * f * f or Cw_.sum() < 10 * f:
+                continue
+            ncc = cv2.matchTemplate(I, Tw, cv2.TM_CCORR_NORMED, mask=Mw)
+            fin = cv2.matchTemplate(skin, Iw_, cv2.TM_CCORR) / max(float(Iw_.sum()), 1.0)
+            frg = cv2.matchTemplate(skin, Rw_, cv2.TM_CCORR) / max(float(Rw_.sum()), 1.0)
+            ch = cv2.matchTemplate(Dt, Cw_, cv2.TM_CCORR) / max(float(Cw_.sum()), 1.0)
+            sc = np.nan_to_num(ncc, nan=-1.0) + EAR_INSIDE_W * (fin - frg) - EAR_CHAMFER_W * ch
+            _, mx, _, loc = cv2.minMaxLoc(sc)
+            if best is None or mx > best[0]:
+                best = (mx, s, a, loc, float(ncc[loc[1], loc[0]]), float(ch[loc[1], loc[0]]), M)
+    if best is None:
+        return None
+    _, s, a, loc, ncc, ch, M = best
+    # hizalanan kulagin ici: ten payi (sac degil) ve parlakligin yuz derisine orani (sakal / sac koyu)
+    Iw_ = cv2.warpAffine(Ti, M, sz, flags=cv2.INTER_NEAREST) > 0.5
+    ys_, xs_ = np.nonzero(Iw_)
+    ys_, xs_ = ys_ + loc[1], xs_ + loc[0]
+    okp = (ys_ < I.shape[0]) & (xs_ < I.shape[1])
+    ys_, xs_ = ys_[okp], xs_[okp]
+    seg_w = v["seg"][wy0:wy1, wx0:wx1][ys_, xs_]
+    skin_in = float(np.isin(seg_w, (SEG_FACE, SEG_BODY)).mean()) if len(ys_) else 0.0
+    g_full = cv2.cvtColor(v["image"], cv2.COLOR_RGB2GRAY)
+    fm = v["mask"] > 127
+    lum = float(np.median(gray[ys_, xs_]) * 255.0 / max(np.median(g_full[fm]), 1.0)) if len(ys_) and fm.any() else 0.0
+    A = M[:, :2]
+    o = np.array([wx0 + tx0, wy0 + ty0], np.float64)                      # sablonun goruntudeki sol ustu
+    c = M[:, 2] + np.array([wx0 + loc[0], wy0 + loc[1]], np.float64) - A @ o
+    return {"ear": ear, "A": A, "c": c, "ncc": round(ncc, 3), "chamfer": round(ch, 3), "scale": float(s),
+            "angle": int(a), "skin": round(skin_in, 3), "lum": round(lum, 3),
+            "ok": bool(ncc >= EAR_MIN_NCC and ch <= EAR_MAX_CHAMFER and skin_in >= EAR_MIN_SKIN and lum >= EAR_MIN_LUM)}
+
+
+def ear_paint(scene, P: np.ndarray, N: np.ndarray, v: dict, al: dict, zone: np.ndarray,
+              gain) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Kulak bolgesi (zone > 0) texel'leri icin hizalanmis fotograftan renk ve boyama payi.
+    Ten ve sac sinirinin EAR_HAIR_GAP px'lik bandi aktarilmaz (kulaga sac rengi tasmasin); bandin derinindeki kesin
+    sac (kulak onundeki favori, kulagi orten sac) fotograftaki kendi rengini alir: maskesi genis FLAME kulak
+    bolgesi sacin ustune ten rengi yama yapiyordu. Donus: (texel indeksi, pay 0..1, renk (n,3), ten payi 0..1)."""
+    ix = np.flatnonzero(zone > 0)
+    R, t, K = (np.asarray(v[q], np.float64) for q in ("R", "t", "K"))
+    C = -R.T @ t
+    Pq = P[ix].astype(np.float64)
+    xc = Pq @ R.T + t
+    u = K[0, 0] * xc[:, 0] / xc[:, 2] + K[0, 2]
+    y = K[1, 1] * xc[:, 1] / xc[:, 2] + K[1, 2]
+    d = C - Pq
+    dist = np.linalg.norm(d, axis=1)
+    d /= dist[:, None]
+    cos = np.clip((N[ix] * d).sum(1), 0.0, 1.0)
+    rays = np.concatenate([np.broadcast_to(C, (len(ix), 3)), -d], 1).astype(np.float32)
+    th = scene.cast_rays(o3d.core.Tensor(rays))["t_hit"].numpy()
+    vis = np.abs(th - dist) < VIS_TOL
+    e = zone[ix]
+    uw = u + e * (al["A"][0, 0] * u + al["A"][0, 1] * y + al["c"][0] - u)
+    yw = y + e * (al["A"][1, 0] * u + al["A"][1, 1] * y + al["c"][1] - y)
+    # ten: sac sinirindan EAR_HAIR_GAP px uzak (kulak kenarindaki sac / golge cizgisi kulaga koyu hat yapiyordu);
+    # sac: ten sinirindan ayni pay kadar icerde. Aradaki bant ve arka plan / giysi aktarilmaz (ton dolgusu).
+    gk = np.ones((2 * EAR_HAIR_GAP + 1,) * 2, np.uint8)
+    hair8 = (v["seg"] == SEG_HAIR).astype(np.uint8)
+    skin8 = np.isin(v["seg"], (SEG_FACE, SEG_BODY)).astype(np.uint8)
+    sk = cv2.erode(skin8, np.ones((5, 5), np.uint8)) & (cv2.dilate(hair8, gk) == 0)
+    hr = cv2.erode(hair8, gk) & (cv2.dilate(skin8, gk) == 0)
+    blur = lambda m: cv2.GaussianBlur(m.astype(np.float32), (7, 7), 1.5)    # noqa: E731
+    use_s = render.sample_bilinear(blur(sk), uw, yw)
+    use = np.clip(use_s + render.sample_bilinear(blur(hr), uw, yw), 0.0, 1.0)
+    w = np.where(vis & (cos >= EAR_MIN_COS), cos ** POW, 0.0)
+    k = np.clip(w / EAR_W0, 0.0, 1.0)
+    alpha = e * k * k * (3 - 2 * k) * use
+    img = v.get("image_hr")
+    s_hr = 1.0 if img is None else img.shape[1] / v["image"].shape[1]
+    col = render.sample_bilinear(v["image"] if img is None else img, uw * s_hr, yw * s_hr)
+    col = col * np.asarray(gain, np.float64)[None]
+    return ix, alpha, col, use_s
+
+
+@functools.lru_cache(maxsize=1)
+def _mirror_index() -> np.ndarray:
+    """FLAME vertex i -> sol-sag simetrik esi (sablonda x -> -x en yakin vertex)."""
+    from scipy.spatial import cKDTree
+    from backend.uv import load_template
+    v = np.asarray(load_template()[0], np.float64)
+    m = v * np.array([-1.0, 1.0, 1.0])
+    return cKDTree(v).query(m, k=1)[1]
+
+
+def mirror_fill(tex: np.ndarray, uvd: dict, scene, verts: np.ndarray, rr: np.ndarray, cc: np.ndarray,
+                tri: np.ndarray, b: np.ndarray, conf: np.ndarray | None, region: np.ndarray | None,
+                w: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """Zayif gorulen texel'leri karsi taraftaki eslerinden tamamlar (MIRROR aciklamasi). rr, cc, tri, b, conf,
+    region ayni texel listesi (tex boyutunda). w verilirse (texel basina hazir yansima payi, ornegin 2048'den
+    buyutulmus) guven yeniden hesaplanmaz. Donus: (yeni doku, texel basina yansima payi)."""
+    S = tex.shape[0]
+    ix = np.flatnonzero(region > 0.01) if w is None else np.flatnonzero(w > 0.02)
+    if not len(ix):
+        return tex, np.zeros(len(rr), np.float32)
+    Pm = (verts[_mirror_index()[tri[ix]]] * b[ix][:, :, None]).sum(1)          # karsi taraftaki nokta
+    q = scene.compute_closest_points(o3d.core.Tensor(Pm.astype(np.float32)))
+    f = q["primitive_ids"].numpy().astype(np.int64)
+    uq = q["primitive_uvs"].numpy().astype(np.float64)
+    bb = np.stack([1 - uq[:, 0] - uq[:, 1], uq[:, 0], uq[:, 1]], 1)
+    t = (uvd["uv"][uvd["faces_uv"][f]] * bb[:, :, None]).sum(1)
+    x, y = t[:, 0] * S, (1.0 - t[:, 1]) * S
+    if w is None:
+        Ci = np.zeros((S, S), np.float32)
+        Ci[rr, cc] = conf
+        cm = render.sample_bilinear(Ci, x, y)
+        wi = np.clip(region[ix] * cm * (1.0 - np.clip(conf[ix], 0.0, 1.0)), 0.0, 1.0)
+    else:
+        wi = np.clip(w[ix], 0.0, 1.0)
+    out = tex.astype(np.float32, copy=True)
+    out[rr[ix], cc[ix]] = (1.0 - wi)[:, None] * out[rr[ix], cc[ix]] + wi[:, None] * render.sample_bilinear(tex, x, y)
+    wf = np.zeros(len(rr), np.float32)
+    wf[ix] = wi
+    return out, wf
+
+
+ALIGN_VIEWS = True    # yan gorusleri on goruse doku uzayinda optik akisla hizala (fit hatasi: cift kenar / bulaniklik)
+ALIGN_W = 0.05        # iki gorusun de bu agirligin ustunde gordugu yuz texel'leri akisa girer
+ALIGN_HP = 8.0        # texel (2048): akis girdisi yuksek gecirgen (isik / pozlama farki akisi bozmasin)
+ALIGN_SMOOTH = 6.0    # texel: akis guvenle agirlikli yumusatilir, ortusme disina sonumlenerek tasinir
+ALIGN_MAX_MM = 6.0    # en buyuk duzeltme (yuz yuzeyinde mm)
+
+
+def _remap(img: np.ndarray, x: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """img'yi texel koordinatlarinda (merkez = tam sayi + 0.5) bilineer orneklenir."""
+    return render.sample_bilinear(img, x, y)
+
+
+def warped_points(fl: np.ndarray, al: dict, x: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Akisla kaydirilmis texel konumlarinin 3B noktasi. x, y: 2048 texel koordinati (merkez = +0.5).
+    Donus: (P (n,3), gecerli mi (n,)); gecersizde (UV adasi disina tasan) cagiran eski noktayi kullanir."""
+    f = _remap(fl, x, y)
+    xq, yq = x + f[:, 0], y + f[:, 1]
+    vv = _remap(al["Vimg"], xq, yq)
+    return _remap(al["Pimg"], xq, yq) / np.maximum(vv, 1e-6)[:, None], vv > 0.99
+
+
+def align_views(per_view: list, rr: np.ndarray, cc: np.ndarray, S: int, P: np.ndarray, face_t: np.ndarray,
+                views: list[dict], info: dict) -> dict:
+    """On gorus referans: her yan gorusun doku uzayindaki rengi on gorusunkine optik akisla hizalanir, sonra o
+    gorusun rengi duzeltilmis 3B noktadan yeniden orneklenir (per_view yerinde guncellenir).
+    Donus: {gorus: akis (S,S,2) texel}, ince ayrinti adimi ayni akisi kullanir."""
+    names = [pv[0] for pv in per_view]
+    if "front" not in names:
+        return {}
+    vd = {v["name"]: v for v in views}
+    Pimg = np.zeros((S, S, 3), np.float32)
+    Pimg[rr, cc] = P
+    Vimg = np.zeros((S, S), np.float32)
+    Vimg[rr, cc] = 1.0
+    reg = np.zeros((S, S), bool)
+    reg[rr[face_t], cc[face_t]] = True
+
+    def uv_img(sel, ws, col):
+        I = np.zeros((S, S, 3), np.float32)
+        W = np.zeros((S, S), np.float32)
+        ix = np.flatnonzero(sel)
+        I[rr[ix], cc[ix]] = col
+        W[rr[ix], cc[ix]] = ws
+        return I, W
+
+    def structure(I, ov):
+        g = I @ np.array([0.299, 0.587, 0.114], np.float32)
+        k = int(6 * ALIGN_HP) | 1
+        num = cv2.GaussianBlur(g * ov, (k, k), ALIGN_HP)
+        den = cv2.GaussianBlur(ov.astype(np.float32), (k, k), ALIGN_HP)
+        hp = g - num / np.maximum(den, 1e-3)
+        return np.where(ov, np.clip(128 + 3 * hp, 0, 255), 128).astype(np.uint8)
+
+    k0 = names.index("front")
+    If, Wf = uv_img(per_view[k0][1], per_view[k0][2], per_view[k0][3])
+    dx = np.linalg.norm(Pimg[:, 1:] - Pimg[:, :-1], axis=-1)[reg[:, 1:] & reg[:, :-1]]   # komsu texel'ler arasi
+    mm_per_tex = float(np.median(dx)) * 1000 if dx.size else 0.15
+    lim = ALIGN_MAX_MM / max(mm_per_tex, 1e-3)
+    flows = {}
+    dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
+    for j, (name, sel, ws, col, ts) in enumerate(per_view):
+        if name == "front" or ws.size == 0:
+            continue
+        Iv, Wv = uv_img(sel, ws, col)
+        ov = reg & (Wf > ALIGN_W) & (Wv > ALIGN_W)
+        if ov.sum() < 5000:
+            continue
+        # akis yarim cozunurlukte (hiz; zaten ALIGN_SMOOTH ile yumusatiliyor), sonra 2048'e buyutulur
+        h = S // 2
+        half = lambda x: cv2.resize(x, (h, h), interpolation=cv2.INTER_AREA)   # noqa: E731
+        flow = dis.calc(half(structure(If, ov)), half(structure(Iv, ov)), None)  # If(x) ~ Iv(x + flow)
+        sg = ALIGN_SMOOTH / 2.0
+        k = int(6 * sg) | 1
+        c = half(ov.astype(np.float32))
+        den = cv2.GaussianBlur(c, (k, k), sg)
+        fl = np.stack([cv2.GaussianBlur(flow[..., i] * c, (k, k), sg) for i in range(2)], -1)
+        fl /= np.maximum(den, 1e-3)[..., None]
+        fl *= np.clip(den / 0.3, 0.0, 1.0)[..., None]                       # ortusme disinda sifira soner
+        fl = cv2.resize(fl, (S, S), interpolation=cv2.INTER_LINEAR) * (S / h)
+        mag = np.linalg.norm(fl, axis=-1)
+        fl *= np.minimum(1.0, lim / np.maximum(mag, 1e-6))[..., None]
+        ix = np.flatnonzero(sel)
+        Pq, okq = warped_points(fl, {"Pimg": Pimg, "Vimg": Vimg}, cc[ix] + 0.5, rr[ix] + 0.5)
+        if okq.sum() < 100:
+            continue
+        v = vd[name]
+        R, t, K = (np.asarray(v[q], np.float64) for q in ("R", "t", "K"))
+        xc = Pq[okq] @ R.T + t
+        u = K[0, 0] * xc[:, 0] / xc[:, 2] + K[0, 2]
+        y = K[1, 1] * xc[:, 1] / xc[:, 2] + K[1, 2]
+        img = v.get("image_hr")
+        sc = 1.0 if img is None else img.shape[1] / v["image"].shape[1]
+        col = col.copy()
+        col[okq] = render.sample_bilinear(v["image"] if img is None else img, u * sc, y * sc)
+        per_view[j] = (name, sel, ws, col, ts)
+        flows[name] = fl
+        a = np.linalg.norm(fl[ov], axis=-1)
+        info.setdefault("align_mm", {})[name] = round(float(np.median(a)) * mm_per_tex, 2)
+    info["_align"] = {"Pimg": Pimg, "Vimg": Vimg}
+    return flows
 
 
 OVERLAP_MIN = 0.2     # renk esitlemede iki gorusun de bu ortalama agirliktan (~cos^3, < 54 derece) fazla gordugu vertex'ler
@@ -475,7 +866,7 @@ def bake_views(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict
     # 90 derece goruslerin agirlik carpani: buruna uzakliga gore 1 -> PROFILE_MIN
     if any("90" in str(v["name"]) for v in views):
         nidx = nose_vertices() if nose_idx is None else nose_idx
-        dn = cKDTree(verts[nidx]).query(P, k=1)[0]
+        dn = (cKDTree(verts[nidx]).query(verts, k=1)[0][tri] * b).sum(1)    # vertex'te, texel'e dagitilir (hiz)
         tt = np.clip((dn - PROFILE_NEAR) / (PROFILE_FAR - PROFILE_NEAR), 0.0, 1.0)
         profile_w = 1.0 - (1.0 - PROFILE_MIN) * tt * tt * (3 - 2 * tt)
     # Kisi maskesi kiyafeti de kapsar: boyun bolgesinde kullanilmaz (tisort rengi boyna bulasmasin)
@@ -509,6 +900,12 @@ def bake_views(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict
     for name in FRONT_REGIONS:
         freg[flame_mask(name)] = 1.0
     front_reg = (freg[tri] * b).sum(1)
+    basal_t = np.zeros(len(P))                               # burun tabani (kolumella, kanat tabani, delik cevresi)
+    if len(verts) == 5023:
+        nz = np.zeros(len(verts))
+        nz[nose_vertices() if nose_idx is None else nose_idx] = 1.0
+        c_ = np.clip((-N[:, 1] - BASAL_NY[0]) / (BASAL_NY[1] - BASAL_NY[0]), 0.0, 1.0)
+        basal_t = (nz[tri] * b).sum(1) * c_ * c_ * (3 - 2 * c_)
     t1 = time.perf_counter()
 
     acc = np.zeros((len(P), 3))
@@ -558,6 +955,7 @@ def bake_views(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict
             m = (1.0 - out_t) * m + out_t * np.maximum(skin_m, hair_m)
             ts = np.clip(out_t * skin_m / np.maximum(m, 1e-6), 0.0, 1.0)  # agirligin ten rengine giden payi
         geo = np.where(vis & photo_ok, cos ** POW, 0.0)          # maskesiz agirlik (uyum olcumu icin)
+        geo[(basal_t > 0.5) & (cos < BASAL_COS)] = 0.0           # burun tabaninda suner egik ornek yok
         if "90" in str(v["name"]):
             geo *= profile_w
         if generic:
@@ -566,12 +964,23 @@ def bake_views(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict
         w = geo * m
         info["agreement"][v["name"]] = view_agreement(geo, face_t, v["mask"], u, y)
         sel = w > 1e-4
-        per_view.append((v["name"], sel, w[sel], render.sample_bilinear(v["image"], u[sel], y[sel]),
-                         None if ts is None else ts[sel]))
+        img_c = v.get("image_hr")
+        if img_c is not None:                                    # renk tam cozunurluklu fotograftan (agirlik ve
+            s_hr = img_c.shape[1] / W                            # maskeler 1600 px'lik kopyada kalir)
+            col = render.sample_bilinear(img_c, u[sel] * s_hr, y[sel] * s_hr)
+        else:
+            col = render.sample_bilinear(v["image"], u[sel], y[sel])
+        per_view.append((v["name"], sel, w[sel], col, None if ts is None else ts[sel]))
         if debug:
             wm = np.zeros((S, S), np.float32)
             wm[rr, cc] = w
             info["weights"][v["name"]] = wm
+    flows = {}
+    if ALIGN_VIEWS:
+        try:
+            flows = align_views(per_view, rr, cc, S, P.astype(np.float32), face_t, views, info)
+        except Exception as e:                                   # noqa: BLE001  hizalama olmazsa eski davranis
+            info["align_error"] = f"{type(e).__name__}: {e}"
     used = []
     for name, sel, ws, col, tsel in per_view:
         a = info["agreement"][name]
@@ -588,7 +997,9 @@ def bake_views(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict
                 ws = ws * (1.0 - tsel)
             used.append((name, sel, ws, col))
     used.sort(key=lambda x: VIEW_ORDER.index(x[0]) if x[0] in VIEW_ORDER else len(VIEW_ORDER))
+    detail_w = {name: (np.flatnonzero(sel).astype(np.int32), ws.astype(np.float32)) for name, sel, ws, _ in used}
     info["gain"] = blend_two_band(len(verts), tri, b, face, used, acc, wsum)
+    wsum_photo = wsum.copy()                                    # ince ayrinti guveni: yalniz fotograf payi
     if generic:                                                 # kulak / boyun bolgesi; sacla kapali kulak haric
         wsum += tone_w                                          # (ince ayrinti yalniz fotograf payiyla tasindi)
         info["ear_hair"], skip = {}, []
@@ -601,6 +1012,22 @@ def bake_views(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict
         reg = np.unique(np.concatenate([flame_mask(k) for k in GENERIC_MASKS if k not in skip]))
         d_reg = cKDTree(verts[reg]).query(verts, k=1)[0]
         keep = (sm(d_reg / GENERIC_RAMP)[tri] * b).sum(1)              # 0: kulak / boyun, 1: fotograf
+        ears_al = {}                                                    # kulak -> (gorus, 2B hizalama)
+        if EAR_PHOTO:
+            for v in views:
+                if "90" not in str(v["name"]) or info["view_factor"].get(v["name"], 0.0) <= 0:
+                    continue
+                try:
+                    al = ear_align(scene, verts, faces, vn, v)
+                except Exception as e:                                  # noqa: BLE001  kulak genel kurala kalir
+                    info.setdefault("ear_align", {})[v["name"]] = f"hata {type(e).__name__}: {e}"
+                    continue
+                if al is None:
+                    continue
+                info.setdefault("ear_align", {})[v["name"]] = {
+                    q: al[q] for q in ("ear", "ncc", "chamfer", "scale", "angle", "skin", "lum", "ok")}
+                if al["ok"] and al["ear"] not in skip and al["ear"] not in ears_al:
+                    ears_al[al["ear"]] = (v, al)
     t2 = time.perf_counter()
 
     seen = wsum > 1e-4
@@ -636,10 +1063,54 @@ def bake_views(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict
         prior_t = PRIOR + (HAIR_PRIOR - PRIOR) * scalp_t
     fill = mesh_fill(len(verts), faces, tri, b, acc, wsum, seen, default, known_min)
     col = (acc + np.multiply(prior_t, 1.0)[..., None] * fill) / (wsum + prior_t)[:, None]      # yumusak gecis
+    ear_detail = []
     if generic:
-        col = keep[:, None] * col + (1.0 - keep)[:, None] * (shade[:, None] * tone[None])
-    if len(verts) == 5023:                                      # burun deligi ici: gorulmeyen kisim koyu ten
-        cav = nostril_cavity(scene, verts, vn, tri, b, nose_vertices())
+        tone_t = np.repeat(tone[None], len(P), 0)
+        paints = []
+        zone_ear = np.zeros(len(P))                             # iki kulagin bolgesi (yansima icin)
+        for ear in ("left_ear", "right_ear"):
+            d_e = cKDTree(verts[flame_mask(ear)]).query(verts, k=1)[0]
+            zone_ear = np.maximum(zone_ear, (sm(1.0 - d_e / EAR_ZONE)[tri] * b).sum(1))
+        for ear, (v, al) in ears_al.items():                    # hizalanmis 90 derece fotograftan kulak
+            try:
+                d_k = cKDTree(verts[flame_mask(ear)]).query(verts, k=1)[0]
+                zone = (sm(1.0 - d_k / EAR_ZONE)[tri] * b).sum(1)
+                gain = info["gain"].get(v["name"], (1.0, 1.0, 1.0))
+                ix, alpha, ec, sk_ = ear_paint(scene, P, N, v, al, zone, gain)
+                core = (alpha > 0.7) & (zone[ix] > 0.99) & (sk_ > 0.9)          # kulagin teni (sac degil)
+                if core.sum() < 200:
+                    continue
+                tone_t += zone[:, None] * (np.median(ec[core], axis=0) - tone)[None]   # gorulmeyen kisim: kulagin tonu
+                paints.append((ix, alpha, ec))
+                ear_detail.append({"view": v["name"], "ix": ix.astype(np.int32), "alpha": alpha.astype(np.float32),
+                                   "zone": zone[ix].astype(np.float32), "A": al["A"], "c": al["c"], "gain": gain})
+                info.setdefault("ear_photo", []).append(ear)
+            except Exception as e:                              # noqa: BLE001  o kulak genel kurala kalir
+                info.setdefault("ear_align", {})[f"{ear}_boya"] = f"hata {type(e).__name__}: {e}"
+        col = keep[:, None] * col + (1.0 - keep)[:, None] * (shade[:, None] * tone_t)
+        for ix, alpha, ec in paints:
+            col[ix] = (1.0 - alpha)[:, None] * col[ix] + alpha[:, None] * ec
+    if len(verts) == 5023:                                      # burun deligi ici: gorulmeyen kisim, ten -> koyu gradyan
+        nidx = nose_vertices()
+        ao = nostril_ao(scene, verts, vn, tri, P, N, nidx)
+        sstep = lambda x, lo, hi: (lambda c: c * c * (3 - 2 * c))(np.clip((x - lo) / (hi - lo), 0.0, 1.0))  # noqa: E731
+        cav = sstep(ao, *NOSTRIL_AO)
+        # doku uzayinda yumusatma (gecerli texel'lerle normalize: UV bosluguna tasmaz); mm -> texel burun yuzeyinde
+        e_ = np.linalg.norm(verts[faces[:, 0]] - verts[faces[:, 1]], axis=1)
+        nf = np.isin(faces, nidx).all(1)
+        uv_e = np.linalg.norm(uvd["uv"][uvd["faces_uv"][:, 0]] - uvd["uv"][uvd["faces_uv"][:, 1]], axis=1) * S
+        tpm = float(np.median(uv_e[nf] / np.maximum(e_[nf] * 1000.0, 1e-6)))     # texel / mm
+        Vi = np.zeros((S, S), np.float32)
+        Vi[rr, cc] = 1.0
+        def soften(x, mm):
+            Xi = np.zeros((S, S), np.float32)
+            Xi[rr, cc] = x
+            sg = max(mm * tpm, 0.5)
+            k_ = int(6 * sg) | 1
+            num = cv2.GaussianBlur(Xi, (k_, k_), sg)
+            den = cv2.GaussianBlur(Vi, (k_, k_), sg)
+            return (num / np.maximum(den, 1e-3))[rr, cc]
+        depth = sstep(soften(cav, NOSTRIL_DEPTH_SOFT_MM), *NOSTRIL_DEPTH)
         # gorulme payi vertex'te ortalanir: delik agzinda yatik bakan gorusun gorunurlugu texel'den texel'e
         # ziplar, texel basina karartma benekli cikiyordu
         sk = np.clip(wsum / NOSTRIL_SEEN, 0.0, 1.0)
@@ -648,12 +1119,36 @@ def bake_views(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict
             sv += np.bincount(tri[:, j], weights=b[:, j] * sk, minlength=len(verts))
             cn += np.bincount(tri[:, j], weights=b[:, j], minlength=len(verts))
         sk = ((sv / np.maximum(cn, 1e-12))[tri] * b).sum(1)
-        a = cav * (1.0 - sk * sk * (3 - 2 * sk))
-        col = (1.0 - a)[:, None] * col + a[:, None] * (NOSTRIL_DARK * mean)[None]
+        a = soften(cav * (1.0 - sk * sk * (3 - 2 * sk)), NOSTRIL_SOFT_MM)
+        inn = np.zeros(len(verts), bool)
+        inn[nidx] = True
+        nsk = seen & inn[tri].all(1) & (ao < 0.2) & (wsum > NOSTRIL_SEEN)   # burnun iyi gorulen saglam teni
+        skin_n = np.median(col[nsk], axis=0) if nsk.sum() > 500 else mean
+        fac = NOSTRIL_SHADE[0] + (NOSTRIL_SHADE[1] - NOSTRIL_SHADE[0]) * depth
+        col = (1.0 - a)[:, None] * col + a[:, None] * (fac[:, None] * skin_n[None])
         info["nostril_texels"] = int((a > 0.5).sum())
+    else:
+        a = np.zeros(len(P))
+    conf = wsum_photo / (wsum_photo + prior_t) * (1.0 - a)      # 1: fotograf rengi, 0: dolgu / ten / delik
+    if generic:
+        conf = conf * keep
+    conf_m = conf.copy()                                        # yansima guveni: + hizalanmis fotograftan boyanan kulak
+    for ix, alpha, _ in (paints if generic else []):
+        conf_m[ix] = np.maximum(conf_m[ix], alpha)
+    info["_detail"] = {"rr": rr.astype(np.int32), "cc": cc.astype(np.int32), "w": detail_w,
+                       "conf": conf.astype(np.float32), "flow": flows, "align": info.pop("_align", None),
+                       "ears": ear_detail}
+    region = np.maximum(basal_t, zone_ear) if generic else basal_t
     tex = np.zeros((S, S, 3), np.float32)
     tex[rr, cc] = col
     tex = push_pull(tex, valid)
+    if MIRROR and len(verts) == 5023 and region.max() > 0:      # zayif kulak / burun tabani karsi taraftan
+        try:
+            tex, wm = mirror_fill(tex, uvd, scene, verts, rr, cc, tri, b, conf_m, region)
+            info["_detail"]["mirror"] = wm                      # ince ayrinti ayni payla yansitir
+            info["mirror_texels"] = int((wm > 0.5).sum())
+        except Exception as e:                                  # noqa: BLE001  yansimasiz devam
+            info["mirror_error"] = f"{type(e).__name__}: {e}"
     if generic:
         tex = hair_detail(tex, rr, cc, tri, b, wsum / (wsum + prior_t), keep)
     t3 = time.perf_counter()
@@ -661,9 +1156,120 @@ def bake_views(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict
     return tex.clip(0, 255).astype(np.uint8), info
 
 
+def add_detail(tex: np.ndarray, info: dict, verts: np.ndarray, faces: np.ndarray, uvd_hi: dict,
+               views: list[dict]) -> np.ndarray:
+    """2048'lik dokuyu uvd_hi boyutuna (4096) buyutur ve 2048'in tasiyamadigi ince ayrintiyi ekler.
+
+    Yuksek dokuda yalniz renk orneklenir (tam cozunurluklu fotograftan); gorus agirliklari (gorunurluk, maske,
+    aci, uyum, on bolge) 2048'lik pisirmeden bilineer buyutulur, blend_two_band'in yuksek bandi gibi
+    (w / wmax)^HI_POW ile birlestirilir. Ayrinti = yuksek doku - (2048'e indirilip geri buyutulmus hali).
+    Dolgu, kulak / boyun ten dolgusu ve burun deligi karartmasinda ayrinti eklenmez (info['_detail']['conf']).
+    """
+    d = info["_detail"]
+    S0, S = tex.shape[0], int(uvd_hi["tex_size"])
+    rr0, cc0 = d["rr"], d["cc"]
+
+    def up(vals: np.ndarray) -> np.ndarray:
+        m = np.zeros((S0, S0), np.float32)
+        m[rr0, cc0] = vals
+        return cv2.resize(m, (S, S), interpolation=cv2.INTER_LINEAR)
+
+    fid = uvd_hi["face_id"]
+    rr, cc = np.nonzero(fid >= 0)
+    conf = up(d["conf"])[rr, cc]
+    use = conf > 0.02
+    ears = []                                                   # hizalanmis 90 derece fotograftan boyanan kulaklar
+    for e in d.get("ears") or []:
+        fa, fz = np.zeros(len(rr0), np.float32), np.zeros(len(rr0), np.float32)
+        fa[e["ix"]], fz[e["ix"]] = e["alpha"], e["zone"]
+        ea, ez = up(fa)[rr, cc], up(fz)[rr, cc]
+        use |= ea > 0.02
+        ears.append((e, ea, ez))
+    rr, cc, conf = rr[use], cc[use], conf[use]
+    ears = [(e, ea[use], ez[use]) for e, ea, ez in ears]
+    tri = faces.astype(np.int32)[fid[rr, cc]]
+    b = uvd_hi["bary"][rr, cc]
+    v32 = verts.astype(np.float32)
+    P = v32[tri[:, 0]] * b[:, :1] + v32[tri[:, 1]] * b[:, 1:2] + v32[tri[:, 2]] * b[:, 2:]
+    ws = []
+    for v in views:
+        if v["name"] in d["w"]:
+            ix, w0 = d["w"][v["name"]]
+            full = np.zeros(len(rr0), np.float32)
+            full[ix] = w0
+            ws.append((v, up(full)[rr, cc]))
+    if not ws:
+        return cv2.resize(tex, (S, S), interpolation=cv2.INTER_LINEAR)
+    wmax = np.max(np.stack([w for _, w in ws]), axis=0)
+    acc = np.zeros((len(P), 3), np.float32)
+    ssum = np.zeros(len(P), np.float32)
+    for v, w in ws:
+        s = np.where(w > 1e-4, (w / np.maximum(wmax, 1e-12)) ** HI_POW, 0.0).astype(np.float32)
+        sel = np.flatnonzero(s > 1e-3)
+        if not len(sel):
+            continue
+        R, t, K = (np.asarray(v[k], np.float32) for k in ("R", "t", "K"))
+        Ps = P[sel]
+        fl = d.get("flow", {}).get(v["name"])
+        if fl is not None and d.get("align") is not None:     # bake_views'teki hizalama akisi (2048 texel)
+            q = S0 / S
+            Pq, okq = warped_points(fl, d["align"], (cc[sel] + 0.5) * q, (rr[sel] + 0.5) * q)
+            Ps = np.where(okq[:, None], Pq, Ps).astype(np.float32)
+        xc = Ps @ R.T + t
+        u = K[0, 0] * xc[:, 0] / xc[:, 2] + K[0, 2]
+        y = K[1, 1] * xc[:, 1] / xc[:, 2] + K[1, 2]
+        img = v.get("image_hr")
+        sc = 1.0 if img is None else img.shape[1] / v["image"].shape[1]
+        col = render.sample_bilinear(v["image"] if img is None else img, u * sc, y * sc)
+        acc[sel] += s[sel, None] * col
+        ssum[sel] += s[sel]
+    ok = ssum > 1e-6
+    base = cv2.resize(tex.astype(np.float32), (S, S), interpolation=cv2.INTER_LINEAR)
+    hi = base.copy()
+    hi[rr[ok], cc[ok]] = acc[ok] / ssum[ok, None]
+    a = np.zeros((S, S), np.float32)
+    a[rr[ok], cc[ok]] = np.clip(conf[ok], 0.0, 1.0)
+    vd = {v["name"]: v for v in views}
+    for e, ea, ez in ears:
+        sel = np.flatnonzero(ea > 0.02)
+        v = vd.get(e["view"])
+        if v is None or not len(sel):
+            continue
+        R, t, K = (np.asarray(v[q], np.float64) for q in ("R", "t", "K"))
+        xc = P[sel].astype(np.float64) @ R.T + t
+        u = K[0, 0] * xc[:, 0] / xc[:, 2] + K[0, 2]
+        y = K[1, 1] * xc[:, 1] / xc[:, 2] + K[1, 2]
+        z = ez[sel]
+        A, c = e["A"], e["c"]
+        uw = u + z * (A[0, 0] * u + A[0, 1] * y + c[0] - u)
+        yw = y + z * (A[1, 0] * u + A[1, 1] * y + c[1] - y)
+        img = v.get("image_hr")
+        sc = 1.0 if img is None else img.shape[1] / v["image"].shape[1]
+        col = render.sample_bilinear(v["image"] if img is None else img, uw * sc, yw * sc) * np.asarray(e["gain"])[None]
+        al = np.clip(ea[sel], 0.0, 1.0)[:, None]
+        hi[rr[sel], cc[sel]] = (1.0 - al) * hi[rr[sel], cc[sel]] + al * col
+        a[rr[sel], cc[sel]] = np.maximum(a[rr[sel], cc[sel]], al[:, 0])
+    low = cv2.resize(cv2.resize(hi, (S0, S0), interpolation=cv2.INTER_AREA), (S, S), interpolation=cv2.INTER_LINEAR)
+    out = base + a[..., None] * (hi - low)
+    wm = d.get("mirror")
+    if MIRROR and wm is not None and len(verts) == 5023:      # 2048'deki yansima (ayni pay) ayrintiyla tekrar
+        try:
+            wh = up(wm)
+            ra, ca = np.nonzero((wh > 0.02) & (fid >= 0))
+            if len(ra):
+                scene = o3d.t.geometry.RaycastingScene()
+                scene.add_triangles(o3d.core.Tensor(verts.astype(np.float32)), o3d.core.Tensor(faces.astype(np.uint32)))
+                out, _ = mirror_fill(out, uvd_hi, scene, verts.astype(np.float64), ra, ca, faces[fid[ra, ca]],
+                                     uvd_hi["bary"][ra, ca].astype(np.float64), None, None, w=wh[ra, ca])
+        except Exception as e:                                # noqa: BLE001  yansimasiz ayrinti
+            print(f"[texture] ince ayrintida yansima atlandi: {type(e).__name__}: {e}")
+    return out.clip(0, 255).astype(np.uint8)
+
+
 def views_from_fit(fit: dict) -> list[dict]:
+    hr = fit.get("images_hr") or [None] * len(fit["view_names"])
     return [{"name": str(n), "K": fit["K"][i], "R": fit["R"][i], "t": fit["t"][i],
-             "image": fit["images"][i], "mask": fit["masks"][i],
+             "image": fit["images"][i], "image_hr": hr[i], "mask": fit["masks"][i],
              "person": fit["person"][i] if "person" in fit else None,
              "seg": fit["seg"][i] if "seg" in fit else None} for i, n in enumerate(fit["view_names"])]
 

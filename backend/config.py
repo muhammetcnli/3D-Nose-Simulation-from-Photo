@@ -11,7 +11,9 @@ FLAME_MASKS = ASSETS / "FLAME_masks.pkl"
 LMK_EMBEDDING = ASSETS / "mediapipe_landmark_embedding.npz"
 UV_NPZ = ASSETS / "uv.npz"
 
-TEX_SIZE = 2048          # doku kenari (px). Sure butcesi izin verirse 4096.
+TEX_SIZE = 2048          # pisirme dokusu kenari (px): agirliklar, dolgu, kulak / boyun, burun deligi bu boyutta
+TEX_DETAIL_SIZE = 4096   # GLB dokusu: 2048'e tam cozunurluklu fotograflardan ince ayrinti eklenir (0 = kapali)
+FULL_RES_JPEG_Q = 95     # views/<ad>_full.jpg (dokunun renk kaynagi) JPEG kalitesi
 UV_PADDING = 4           # 2048'de UV adalari arasi bosluk (px); TEX_SIZE ile olceklenir
 
 # Standart gorunumler (ARCHITECTURE.md 3.7)

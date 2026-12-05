@@ -20,11 +20,11 @@ def imread(path: str | Path, flags: int = cv2.IMREAD_COLOR) -> np.ndarray:
     return img
 
 
-def imwrite(path: str | Path, img: np.ndarray) -> None:
-    """Uzantiya gore kodlar (BGR bekler), klasoru gerekirse olusturur."""
+def imwrite(path: str | Path, img: np.ndarray, params: list[int] | None = None) -> None:
+    """Uzantiya gore kodlar (BGR bekler), klasoru gerekirse olusturur. params: cv2.imencode secenekleri."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    ok, buf = cv2.imencode(path.suffix, img)
+    ok, buf = cv2.imencode(path.suffix, img, params or [])
     if not ok:
         raise IOError(f"goruntu kodlanamadi: {path}")
     buf.tofile(str(path))
