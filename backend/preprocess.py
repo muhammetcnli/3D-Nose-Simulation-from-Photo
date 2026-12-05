@@ -268,6 +268,12 @@ def _profile_points(prof: np.ndarray, face_skin: np.ndarray, facing_left: bool) 
     # nasion: uç ile alnı birleştiren kirişin en derin noktası (alın eğimi ve kaş çıkıntısından bağımsız)
     forehead = int(max(top, tip - 0.50 * hf))
     nasion = concave(forehead, tip)
+    # Saç çizgisindeki bir çentik tüm alın kirişine göre kaş hizasından daha derin çıkabilir.
+    # Böyle bir uç değerde hem burun kökünü hem kaş çıkıntısını alt alın bölgesinde yeniden ara.
+    brow_top = int(max(top, tip - 0.32 * hf))
+    if nasion is not None and nasion < brow_top:
+        forehead = brow_top
+        nasion = concave(forehead, tip)
     glabella = arg(np.argmax, forehead, nasion) if nasion is not None else None
     # burnun hemen altı hâlâ dudaktan önde olduğu için sıra: uç altındaki çukur → onun altındaki ilk
     # çıkıntı (üst dudak, labrale_sup) → uç ile dudak kirişinin en derin noktası (subnasale)

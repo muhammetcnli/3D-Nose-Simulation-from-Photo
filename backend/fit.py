@@ -297,6 +297,62 @@ def _load_refs() -> dict[str, int]:
     return tools.find_refs_template(fl.v_template, fl.masks, tools.template_landmarks(fl.v_template, fl.faces))
 
 
+def _align_visible_ear(vertices, view, K, R, t, observed):
+    """Profilde seçilebilen kulak arka kenarını yatay ve dikey eksende yerel olarak hizala."""
+    from scipy.spatial import cKDTree
+    from backend.preprocess import SEG_FACE
+
+    fl = get_flame()
+    camera = -R.T @ t
+    side = "left_ear" if camera[0] > 0 else "right_ear"
+    ear = fl.masks[side]
+    pc = vertices[ear] @ R.T + t
+    if np.min(pc[:, 2]) <= 0:
+        return
+    uvw = pc @ K.T
+    uv = uvw[:, :2] / uvw[:, 2:]
+    back = 1 if view.facing_left else -1
+    x = back * uv[:, 0]
+    width = 0.22 * np.ptp(x)  # kulak kepçesinin arka şeridi
+    height = np.ptp(uv[:, 1])
+    px, py = observed["photo_px"]
+    cols = np.flatnonzero(np.abs(np.arange(view.seg.shape[1]) - (px - back * width / 2)) <= width / 2)
+    if len(cols) < 3 or height < 10:
+        return
+    hits = (view.seg[:, cols] == SEG_FACE).mean(1) > 0.28
+    rows = np.flatnonzero(hits & (np.abs(np.arange(len(hits)) - py) < 0.85 * height))
+    if not len(rows):
+        return
+    runs = np.split(rows, np.flatnonzero(np.diff(rows) > 2) + 1)
+    rim_rows = min(runs, key=lambda run: np.min(np.abs(run - py)))
+    # Çok kısa bir ten parçası (saç arası) veya boyunla birleşen uzun şerit kulak ölçüsü vermez.
+    if (not 0.30 * height <= np.ptp(rim_rows) <= 0.90 * height
+            or np.min(np.abs(rim_rows - py)) > 0.10 * height):
+        return
+    rim = x >= x.max() - width
+    model = np.array([back * np.quantile(x, 0.99), (uv[rim, 1].min() + uv[rim, 1].max()) / 2])
+    target = np.array([px, (rim_rows[0] + rim_rows[-1]) / 2])
+    # Perspektif izdüşümün model Y,Z'ye göre türevi. Yanal kafa genişliği korunur.
+    center = pc[rim].mean(0)
+    jac = K[:2, :2] @ (R[:2, 1:] - np.outer(center[:2] / center[2], R[2, 1:])) / center[2]
+    if np.linalg.cond(jac) > 3:
+        return
+    delta = np.linalg.solve(jac, target - model)
+    distance = np.linalg.norm(delta)
+    if not 0.001 < distance < 0.055:
+        return
+    delta *= min(1.0, 0.014 / distance)
+    template = fl.v_template
+    d_ear = cKDTree(template[ear]).query(template)[0]
+    d_face = cKDTree(template[fl.masks["face"]]).query(template)[0]
+    mix = np.clip(1 - d_ear / 0.035, 0, 1)
+    weight = mix * mix * (3 - 2 * mix) * np.clip(d_face / 0.018, 0, 1)
+    weight[fl.lmk_vert_idx.ravel()] = 0
+    weight[fl.masks["nose"]] = 0
+    vertices[:, 1:] += weight[:, None] * delta
+    observed["rim_shift_yz_mm"] = np.round(1000 * delta, 1).tolist()
+
+
 @dataclass
 class FitResult:
     vertices: np.ndarray                 # (5023, 3) β, ψ ile; nose.py burun offset'ini ekler
@@ -616,7 +672,9 @@ def fit(views: dict, steps_rigid: int = STEPS_RIGID, steps_shape: int = STEPS_SH
             err.append(float(d.mean()))
             oerr.append(float(oval_d2(n, project(n, vs[curve_loc])).sqrt().mean()) if n in oval_obs else float("nan"))
         for n in ear_sel:
-            ear_info[n]["d_mm"] = round(ear_gap_mm(n, vs), 1)
+            i = names.index(n)
+            _align_visible_ear(verts, views[n], Ks[i], Rs[i], ts[i], ear_info[n])
+            ear_info[n]["d_mm"] = round(ear_gap_mm(n, T(verts[need])), 1)
 
     names = list(names)
     for n, v in extra.items():

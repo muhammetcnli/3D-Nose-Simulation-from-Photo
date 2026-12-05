@@ -290,7 +290,8 @@ def bake_views(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict
         nidx = nose_vertices() if nose_idx is None else nose_idx
         dn = cKDTree(verts[nidx]).query(P, k=1)[0]
         tt = np.clip((dn - PROFILE_NEAR) / (PROFILE_FAR - PROFILE_NEAR), 0.0, 1.0)
-        profile_w = 1.0 - (1.0 - PROFILE_MIN) * tt * tt * (3 - 2 * tt)
+        profile_nose_color = 1.0 - tt * tt * (3 - 2 * tt)
+        profile_w = PROFILE_MIN + (1.0 - PROFILE_MIN) * profile_nose_color
     # Kisi maskesi kiyafeti de kapsar: boyun bolgesinde kullanilmaz (tisort rengi boyna bulasmasin)
     person_ok = np.ones(len(P), bool)
     if any(v.get("person") is not None for v in views):
@@ -360,11 +361,26 @@ def bake_views(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict
         geo = np.where(vis & photo_ok, cos ** POW, 0.0)          # maskesiz agirlik (uyum olcumu icin)
         if "90" in str(v["name"]):
             geo *= profile_w
+        name = v["name"]
+        agreement = view_agreement(geo, face_t, v["mask"], u, y)
+        confidence = 1.0 if name == "front" else float(np.clip((agreement - AGREE_LO) / (AGREE_HI - AGREE_LO), 0, 1))
+        confidence = confidence * confidence * (3 - 2 * confidence)
+        info["agreement"][name] = agreement
+        info["view_factor"][name] = confidence
         if generic:
-            hacc += geo * render.sample_bilinear((v["seg"] == SEG_HAIR).astype(np.float32), u, y)
-            hsum += geo
+            # Reddedilen bir profil, kulağın saçla örtülü sayılmasına da yol açmamalı.
+            hair_sample = render.sample_bilinear((v["seg"] == SEG_HAIR).astype(np.float32), u, y)
+            hacc += confidence * geo * hair_sample
+            hsum += confidence * geo
         w = geo * m
-        info["agreement"][v["name"]] = view_agreement(geo, face_t, v["mask"], u, y)
+        if name in ("right90", "left90"):
+            # Profil kamerası burun siluetine oturur. Göz ve kulak fotoğrafta
+            # şakağa izdüşebilir. Ham profil rengini burun çevresinde kullan.
+            color_region = profile_nose_color
+            if generic:
+                hair_region = (~face_t) * (hair_sample > 0.95) * hair_m / PERSON_W
+                color_region = np.maximum(color_region, hair_region)
+            w *= color_region
         sel = w > 1e-4
         per_view.append((v["name"], sel, w[sel], render.sample_bilinear(v["image"], u[sel], y[sel]),
                          None if ts is None else ts[sel]))
@@ -373,10 +389,7 @@ def bake_views(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict
             wm[rr, cc] = w
             info["weights"][v["name"]] = wm
     for name, sel, ws, col, tsel in per_view:
-        a = info["agreement"][name]
-        k = 1.0 if name == "front" else float(np.clip((a - AGREE_LO) / (AGREE_HI - AGREE_LO), 0.0, 1.0))
-        k = k * k * (3 - 2 * k)                                  # smoothstep
-        info["view_factor"][name] = k
+        k = info["view_factor"][name]
         if k > 0:
             if tsel is None:
                 acc[sel] += (k * ws)[:, None] * col
