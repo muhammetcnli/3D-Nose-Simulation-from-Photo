@@ -190,6 +190,12 @@ button[aria-pressed="true"] { background: var(--accent-soft); border-color: var(
 /* ---------- dar ekran (F19) ---------- */
 @media (max-width: 900px) {
   .slots { grid-template-columns: 1fr 1fr; }
+  /* araç çubuğu tek satır, yatay kaydırılır: model ekranın büyük kısmında kalsın */
+  .toolbar { flex-wrap: nowrap; overflow-x: auto; justify-content: flex-start; padding: 8px; gap: 8px; scrollbar-width: thin; }
+  .toolbar .btn-group { flex-wrap: nowrap; flex-shrink: 0; gap: 4px; }
+  .toolbar button { min-height: 34px; padding: 6px 10px; font-size: 14px; white-space: nowrap; }
+  .proof-bar { flex-wrap: nowrap; overflow-x: auto; }
+  .proof-bar > * { flex-shrink: 0; }
   .viewer-layout { flex-direction: column; height: auto; }
   #viewport { height: 62vh; flex: none; }
   .panel { width: 100%; border-left: none; border-top: 1px solid var(--line); }

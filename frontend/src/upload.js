@@ -29,7 +29,7 @@ export function guessSlot(name) {
   return null;
 }
 
-const MAX_PHOTO_MB = 25, MAX_VIDEO_MB = 200;
+const MAX_PHOTO_MB = 60, MAX_VIDEO_MB = 200;
 const PHOTO_RE = /\.(jpe?g|png|heic|heif|webp)$/i, VIDEO_RE = /\.(mp4|mov|m4v|webm)$/i;
 
 // Üstten bakış: kamera altta. Kişinin sağı izleyicinin solundadır;
