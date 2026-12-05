@@ -1,0 +1,18 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Node
+node_modules/
+dist/
+
+# Model dosyaları (herkes FLAME sitesinden kendisi indirir) ve üretilen çıktılar (docs/ARCHITECTURE.md bölüm 9)
+assets/
+out/
+
+# Diğer
+.vscode/
+.env
+.DS_Store
+Thumbs.db

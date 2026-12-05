@@ -1,0 +1,22 @@
+# Python 3.12 (3.11 de olur). Kurulum:
+#   uv venv --python 3.12 backend\.venv
+#   uv pip install --python backend\.venv torch --index-url https://download.pytorch.org/whl/cu126   # NVIDIA GPU; GPU yoksa --index-url'siz kur
+#   uv pip install --python backend\.venv -r requirements.txt
+#
+# Model dosyaları repoda yok, assets/flame/ altına elle konur (bkz. docs/roadmap/muhammet.md):
+#   flame2023_Open.pkl, FLAME_masks.pkl, mediapipe_landmark_embedding.npz,
+#   face_landmarker.task, selfie_multiclass_256x256.tflite
+
+torch>=2.4
+numpy>=1.26
+scipy>=1.11
+opencv-python>=4.9
+pillow>=10.0
+pillow-heif>=0.16
+mediapipe>=0.10.14
+trimesh>=4.0
+open3d>=0.18
+xatlas>=0.0.9
+fastapi>=0.110
+uvicorn[standard]>=0.29
+python-multipart>=0.0.9
