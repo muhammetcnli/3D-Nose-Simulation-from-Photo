@@ -230,7 +230,9 @@ Bu yüzden sıra önemli değildir. Başka araç aktif değilken ağırlığı 1
    - yanak/çene ovali: MediaPipe'ın oval noktaları (FLAME gömmesinde yok) FLAME yüz maskesinin dış sınır eğrisine
      kayan nokta-eğri mesafesiyle bağlanır. Ön görüşte hepsi; 45°'de yakın taraf + çene (uzak taraf kapalı).
    - `‖β‖²` ve `‖ψ‖²` önselleri
-3. 90° görüşlerde MediaPipe zayıf kalır. Bu görüşlerde landmark ağırlığı düşürülür ve görüş sadece `nose.py`'deki profil kaybına girer.
+3. 90° görüşlerde MediaPipe landmark'ı hiç kullanılmaz (görünmeyen yarım yüzü uydurur; eski "yaw ≥ 55° ise kullan" kuralı
+   gerçek profilin ~50° okunmasıyla sınırdaydı, aynı fotoğraf yeniden sıkıştırılınca yol değiştiriyordu). Görüş yalnız
+   profil noktalarıyla ve `nose.py`'deki profil kaybıyla oturur.
    90° kamerası profil noktalarına (glabella, nasion, burun ucu, subnasale, üst dudak) oturur; nominal yönü ön kamera ·
    Ry(∓90°). Nominalden sapma kamera ekseninde ayrıştırılır: görüntü düzlemindeki dönüş (baş kaldırma) noktalarca
    belirlenir, ~N(0, 8°); görüntü dışı iki dönüş (sağa-sola, yukarı-aşağı) orta hattaki noktaları kaydırmaz, profili

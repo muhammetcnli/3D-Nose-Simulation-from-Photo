@@ -53,7 +53,10 @@ FACE_MIN_FRAC = 0.18      # yüz yüksekliği / görüntü yüksekliği
 EXPR_MAX = 0.4            # mouthSmile*, jawOpen
 YAW_TOL_FRONT = 20.0
 YAW_MIN_45, YAW_MAX_45 = 15.0, 70.0
-YAW_MIN_RELIABLE_90 = 55.0  # 90° görüşte bundan küçük yaw bulunursa landmark'lar yanlış yüze aittir
+# ±90° görüşte MediaPipe landmark'ı kullanılmaz: görünmeyen yarım yüzü uydurur ve gerçek profilde yaw'ı ~50° okur.
+# Eski kural (yaw ≥ 55° ise kullan) eşiğin tam sınırındaydı: aynı profil JPEG yeniden sıkıştırılınca landmark yoluna
+# geçiyor, 90° kamera sınırı da uygulanmıyordu (Salih EXIF'siz: burun farkı 0.63 mm, siluet 1.6 mm; hep profil
+# yolu: 0.21 mm, 0.41 mm). 90° görüş her zaman profil noktaları + nose.py profil kaybıyla oturur.
 
 SEG_BG, SEG_HAIR, SEG_BODY, SEG_FACE, SEG_CLOTHES, SEG_OTHER = range(6)
 
@@ -304,7 +307,7 @@ class Preprocessor:
             Rmp = M[:3, :3] / np.linalg.norm(M[:3, :3], axis=0)   # olası ölçeği at
             yaw = float(np.degrees(np.arctan2(Rmp[2, 0], Rmp[0, 0])))
             pitch = float(np.degrees(np.arcsin(np.clip(-Rmp[1, 2], -1, 1))))
-            reliable = not (name.endswith("90") and abs(yaw) < YAW_MIN_RELIABLE_90)
+            reliable = not name.endswith("90")
             if reliable:
                 vd.landmarks = L
                 vd.R_init = _GL2CV @ Rmp
