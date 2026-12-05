@@ -13,7 +13,7 @@ frontend/dist/
 # 64 MB olduğu için izlenmez. Üretilen çıktılar (docs/ARCHITECTURE.md bölüm 9) izlenmez.
 assets/*
 !assets/flame/
-assets/flame/uv.npz
+assets/flame/uv*.npz
 out/
 *.glb
 

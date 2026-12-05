@@ -1,0 +1,13 @@
+# Model ve ikili dosyalarda satır sonu dönüşümü YOK. FLAME_masks.pkl metin tabanlı bir pickle (protocol 0),
+# git onu metin sanıp Windows'ta (core.autocrlf=true) LF -> CRLF çevirince dosya bozuluyordu.
+*.pkl    binary
+*.npz    binary
+*.npy    binary
+*.task   binary
+*.tflite binary
+*.glb    binary
+*.gif    binary
+*.png    binary
+*.jpg    binary
+*.jpeg   binary
+*.pdf    binary
