@@ -28,6 +28,7 @@ import numpy as np
 from PIL import Image, ImageOps
 
 from backend.flame import ASSETS, REPO_ROOT, get_flame
+from backend.imio import imread, imwrite  # noqa: F401  (cv2 ASCII dışı yolda sessizce yazmıyor)
 
 try:  # HEIC (iPhone) desteği
     import pillow_heif
@@ -65,24 +66,6 @@ HEAD_CROP_MARGIN = 1.3       # ikinci segmentasyon geçişi için baş kutusunun
 
 # OpenGL (MediaPipe kamera) → OpenCV kamera
 _GL2CV = np.diag([1.0, -1.0, -1.0])
-
-
-def imwrite(path: str | Path, img: np.ndarray, params=()) -> None:
-    """cv2.imwrite yerine: Windows'ta ASCII dışı yollarda (ör. "Canlı") cv2.imwrite sessizce hiçbir şey yazmaz."""
-    path = Path(path)
-    ok, buf = cv2.imencode(path.suffix or ".png", img, list(params))
-    if not ok:
-        raise IOError(f"kodlanamadı: {path}")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(buf.tobytes())
-
-
-def imread(path: str | Path, flags: int = cv2.IMREAD_COLOR) -> np.ndarray:
-    """cv2.imread yerine (aynı sebep). BGR döner, okunamazsa hata verir."""
-    img = cv2.imdecode(np.fromfile(str(path), dtype=np.uint8), flags)
-    if img is None:
-        raise IOError(f"okunamadı: {path}")
-    return img
 
 
 def focal_from_exif(img: Image.Image, w: int, h: int) -> float:
@@ -567,8 +550,7 @@ def main(argv=None) -> int:
             sh = f"{v.sharpness:6.0f}" if v.sharpness is not None else "   -  "
             print(f"  {n:8s} yaw {yaw}  keskinlik {sh}  yüz {100 * (v.face_frac or 0):3.0f}%  "
                   f"landmark {'var' if v.lmk_ok else 'yok'}  profil {'var' if v.profile is not None else '-'}")
-            imwrite(dbg / f"preprocess_{d.name}_{n}.jpg",
-                        debug_image(v, pre.mp_embedded, pre.mp_embedded_nose), [cv2.IMWRITE_JPEG_QUALITY, 85])
+            imwrite(dbg / f"preprocess_{d.name}_{n}.jpg", debug_image(v, pre.mp_embedded, pre.mp_embedded_nose))
         for w in res.warnings:
             print("  uyarı:", w)
     return 0
