@@ -56,7 +56,26 @@ OVAL_OBLIQUE_SIN = 0.34     # kamera yönü orta düzlemden ~20°'den fazla ayr�
 OVAL_Y_TOP = 0.03           # eğrinin üst ucu (m, şablonda): göz hizası; 234/454 bunun altında kalır
 SIGMA_OVAL = 6.0            # oval noktaları iç landmark'lardan gürültülü (sakal, gölge)
 OVAL_WEIGHT = 1.0
-
+# Kafa derinliği (burun ucu → kulak): hiçbir gözlem belirlemiyor, β önseli ortalama kafayı tutuyor. Test kişilerinde
+# model kulağı 90° fotoğrafta gerçek kulağın 1.5–4 cm önüne (yanağa, favoriye) düşüyor, doku orada hayalet kulak
+# bırakıyordu; göz ve dudak noktaları doğru yerde, kamera mesafesi makul (perspektif ±%40 kulağı ≤ 13 mm kaydırır):
+# kamera değil şekil eksik. Kamerayı çevirmek de β'yı kulağa göre zorlamak da burnu ve yüz ölçeğini bozuyordu; bu
+# yüzden fit'ten sonra yalnız kulak ve kafanın arka-yan kısmı model ekseninde geriye/öne kaydırılır (_head_back_weights):
+# yüz maskesi (burun, landmark'lar, çene hattı / oval eğrisi), yüzün önü ve kulak memesinin altındaki boyun birebir
+# aynı kalır; geçiş yüz sınırı ile kulak arasındaki şeritte (kafanın yanı z boyunca düz, kayma onu bozmaz).
+# Gözlem: 90° fotoğrafta yüz derisinin (kulak dahil, preprocess.SEG_FACE) kulak hizasında arkaya en çok uzandığı nokta
+# = kulak kepçesinin arka kenarı; model: görünen kulağın en arkaya izdüşen vertex'i; yalnız yatay fark.
+EAR_BAND = 0.8              # kulak satırları: nasion − 0.8·d … subnasale + 0.8·d (d = subnasale − nasion, px); baş eğikse kayar
+EAR_TOP_FRAC = 0.05         # banttaki satırların en arkaya uzanan %5'i (helix arka kenarı), medyanı
+EAR_SPAN = 1.3              # burun ucundan en fazla bu kadar yüz boyu (scale) geride ara (başka ten parçası olmasın)
+EAR_GATE_MM = (-20.0, 45.0) # fark (fotoğraf − model, arkaya +) bu aralıkta değilse kulak saçla örtülü / segmentasyon
+                            # şüpheli sayılır, o görüş kullanılmaz
+EAR_AGREE_MM = 10.0         # iki yan bundan fazla ayrışırsa (kafa derinliği tek sayı) fark poz hatasından gelir
+                            # (Salih: 23 / 34 mm, model kulağı saçta): düzeltme yapılmaz
+EAR_TAU_PX = 2.0            # modelin en arka noktası: yumuşak maksimum sıcaklığı
+HEAD_DEPTH_RAMP_Z = (0.0, -0.035)     # m, şablon z: önünde kaydırma yok (landmark'lar z ≥ 0.018), arkasında tam (kulak önü)
+HEAD_DEPTH_RAMP_Y = (-0.075, -0.04)   # m, şablon y: altında yok (çene açısı hizası), üstünde tam (kulak memesi -0.037)
+HEAD_DEPTH_RAMP_FACE = 0.010          # m: yüz maskesinden bu uzaklıkta tam (kulak vertex'lerinin %90'ı 11 mm'den uzak)
 
 def _rodrigues(r):
     """axis-angle (..., 3) → dönüş matrisi (..., 3, 3), torch, türevlenebilir."""
@@ -175,6 +194,67 @@ def _oval_points(R: np.ndarray, t: np.ndarray, front: bool) -> list[tuple[int, s
     return pts
 
 
+_EAR_BACK = None
+_HEAD_BACK_W = None
+
+
+def _head_back_weights() -> np.ndarray:
+    """(5023,) kafa derinliği kaydırma ağırlığı 0…1 (bkz. HEAD_DEPTH_*): yüz maskesinde, yüzün önünde ve boyunun
+    alt kısmında 0, kulakta ve kafanın arka-yan kısmında 1, aralarda smoothstep."""
+    global _HEAD_BACK_W
+    if _HEAD_BACK_W is None:
+        fl = get_flame()
+        v = fl.v_template
+        from scipy.spatial import cKDTree
+        d = cKDTree(v[fl.masks["face"]]).query(v)[0]                    # yüz maskesine uzaklık (m)
+        sm = lambda x: (lambda c: c * c * (3 - 2 * c))(np.clip(x, 0.0, 1.0))
+        (z0, z1), (y0, y1) = HEAD_DEPTH_RAMP_Z, HEAD_DEPTH_RAMP_Y
+        _HEAD_BACK_W = (sm(d / HEAD_DEPTH_RAMP_FACE) * sm((z0 - v[:, 2]) / (z0 - z1))
+                        * sm((v[:, 1] - y0) / (y1 - y0)))
+    return _HEAD_BACK_W
+
+
+def _ear_back_verts() -> dict[str, np.ndarray]:
+    """Her kulağın arka yarısı (şablonda en arkadaki %40 vertex): kulak kepçesinin arka kenarını içerir.
+    Anahtar: "+" kişinin solu (x > 0), "-" sağı."""
+    global _EAR_BACK
+    if _EAR_BACK is None:
+        fl = get_flame()
+        v = fl.v_template
+        out = {}
+        for k in ("left_ear", "right_ear"):
+            idx = np.asarray(fl.masks[k])
+            z = v[idx, 2]
+            out["+" if v[idx, 0].mean() > 0 else "-"] = idx[z <= np.quantile(z, 0.4)]
+        _EAR_BACK = out
+    return _EAR_BACK
+
+
+def photo_ear_back(view, span_px: float) -> tuple[float, float] | None:
+    """90° fotoğrafta kulak kepçesinin arka kenarı (x, y) px: kulak hizası bandında yüz derisinin (SEG_FACE) her
+    satırda burun ucundan en uzak pikseli, bunların en arkadaki EAR_TOP_FRAC'ının medyanı. Bulunamazsa None."""
+    from backend.preprocess import SEG_FACE
+    pp = view.profile_points or {}
+    if view.seg is None or view.facing_left is None or not {"nasion", "subnasale", "pronasale"} <= pp.keys():
+        return None
+    H, W = view.seg.shape
+    yn, ys = pp["nasion"][1], pp["subnasale"][1]
+    d = ys - yn
+    if d <= 0:
+        return None
+    y0, y1 = int(max(yn - EAR_BAND * d, 0)), int(min(ys + EAR_BAND * d, H))
+    back = 1.0 if view.facing_left else -1.0                    # burun solda ise kafanın arkası +x
+    rel = back * (np.arange(W) - pp["pronasale"][0])            # burun ucunun ne kadar gerisinde (px)
+    ok = (view.seg[y0:y1] == SEG_FACE) & (rel >= 0)[None] & (rel <= span_px)[None]
+    has = ok.any(1)
+    if has.sum() < 10:
+        return None
+    far = np.where(ok, rel[None], -1.0).max(1)[has]
+    rows = np.arange(y0, y1)[has]
+    top = np.argsort(far)[-max(3, int(len(far) * EAR_TOP_FRAC)):]
+    return float(pp["pronasale"][0] + back * np.median(far[top])), float(np.median(rows[top]))
+
+
 def _load_refs() -> dict[str, int]:
     p = ASSETS / "nose_refs.json"
     if p.exists():
@@ -198,6 +278,9 @@ class FitResult:
     timings: dict = field(default_factory=dict)
     warnings: list = field(default_factory=list)
     oval_px: np.ndarray | None = None    # (V,) yanak/çene ovali noktalarının model eğrisine ortalama uzaklığı (px), profilde nan
+    ear: dict = field(default_factory=dict)   # ±90°: {ad: {photo_px, d0_mm, d_mm, used}} kulak arka kenarı farkı
+                                              # (fotoğraf − model, + : fotoğraftaki kulak daha geride), önce / sonra
+    head_depth_mm: float = 0.0                # kulak ve kafanın arkasının geriye kaydırılma miktarı (_head_back_weights)
 
 
 def fit(views: dict, steps_rigid: int = STEPS_RIGID, steps_shape: int = STEPS_SHAPE,
@@ -221,8 +304,9 @@ def fit(views: dict, steps_rigid: int = STEPS_RIGID, steps_shape: int = STEPS_SH
     # ---- yalnız gereken vertex'ler (hız): landmark üçgenleri + profil referansları + göz köşeleri + oval eğrisi
     prof_keys = [k for k in PROFILE_WEIGHTS if k in refs]
     curve, chin = _oval_curve()
-    need = np.unique(np.concatenate([fl.lmk_vert_idx.ravel(),
-                                     [refs[k] for k in prof_keys], [refs["en_l"], refs["en_r"]], curve]))
+    ear_back = _ear_back_verts()
+    need = np.unique(np.concatenate([fl.lmk_vert_idx.ravel(), [refs[k] for k in prof_keys],
+                                     [refs["en_l"], refs["en_r"]], curve, *ear_back.values()]))
     loc = {int(g): i for i, g in enumerate(need)}
     T = lambda a: torch.as_tensor(np.ascontiguousarray(a), dtype=dt, device=device)
     v0 = T(fl.v_template[need])
@@ -419,11 +503,55 @@ def fit(views: dict, steps_rigid: int = STEPS_RIGID, steps_shape: int = STEPS_SH
         steps_shape, True, True, "şekil")
     timings["shape"] = time.perf_counter() - t0
 
+    # ---- 5) kafa derinliği (bkz. HEAD_DEPTH_*, EAR_*): 90° fotoğraflardaki kulak arka kenarına göre kafanın arkası
+    ear_sel: dict = {}          # ±90°: (görünen kulağın arka vertex'leri, arka yön ±1, gözlenen arka kenar x px)
+    ear_info: dict = {}
+
+    def ear_gap_mm(n, vs) -> float:
+        """Fotoğraftaki kulak arka kenarı − modelinki, arka yönde (mm, kulak derinliğinde)."""
+        li, bk, xo = ear_sel[n]
+        u = project(n, vs[li])[:, 0] * bk
+        m = EAR_TAU_PX * torch.logsumexp(u / EAR_TAU_PX, 0)                  # en arka nokta (yumuşak maksimum)
+        R = _rodrigues(dr[n]) @ Rb[n]
+        z = (vs[li] @ R.T + tt[n])[:, 2].mean()
+        return float((bk * xo - m) * z / (f0[n] * torch.exp(log_f)) * 1000.0)
+
+    w_back = _head_back_weights()
+    shift = 0.0
+    with torch.no_grad():
+        vs = verts_sub()
+        gaps = []
+        for n in prof_views:
+            v = views[n]
+            ph = photo_ear_back(v, EAR_SPAN * scale[n]) if getattr(v, "seg", None) is not None else None
+            if ph is None:
+                continue
+            R = (_rodrigues(dr[n]) @ Rb[n]).cpu().numpy().astype(np.float64)
+            C = -R.T @ tt[n].cpu().numpy().astype(np.float64)                 # görünen kulak: kamera hangi yanda
+            li = torch.as_tensor([loc[int(g)] for g in ear_back["+" if C[0] > 0 else "-"]], device=device)
+            ear_sel[n] = (li, 1.0 if v.facing_left else -1.0, ph[0])
+            d0 = ear_gap_mm(n, vs)
+            used = EAR_GATE_MM[0] <= d0 <= EAR_GATE_MM[1]
+            ear_info[n] = {"photo_px": [round(ph[0], 1), round(ph[1], 1)], "d0_mm": round(d0, 1), "used": used}
+            if used:
+                gaps.append(d0)
+            else:
+                ear_info[n]["note"] = "fark aralık dışı (saç kulağı örtüyor olabilir)"
+        if len(gaps) == 2 and abs(gaps[0] - gaps[1]) > EAR_AGREE_MM:
+            for i in ear_info.values():                      # kullanıcı uyarısı değil: rapora (report.json) yazılır
+                i.update(used=False, note="iki yan tutarsız (profil kamera duruşu şüpheli)")
+            gaps = []
+        if gaps:
+            shift = float(np.mean(gaps))
+            v0 -= T(w_back[need, None] * np.array([0.0, 0.0, shift / 1000.0]))   # verts_sub() artık kaydırılmış
+
     # ---- sonuç
     with torch.no_grad():
         b = beta.cpu().numpy().copy()
         p = psi.cpu().numpy().copy()
-        verts = fl.forward(b, p).astype(np.float32)
+        verts = fl.forward(b, p)
+        verts[:, 2] -= w_back * shift / 1000.0
+        verts = verts.astype(np.float32)
         Ks, Rs, ts, err, oerr = [], [], [], [], []
         vs = verts_sub()
         L3 = lmk3d(vs)
@@ -439,6 +567,8 @@ def fit(views: dict, steps_rigid: int = STEPS_RIGID, steps_shape: int = STEPS_SH
                 d = (project(n, vs[[prof_loc[k] for k in ks]]) - o).norm(dim=-1)
             err.append(float(d.mean()))
             oerr.append(float(oval_d2(n, project(n, vs[curve_loc])).sqrt().mean()) if n in oval_obs else float("nan"))
+        for n in ear_sel:
+            ear_info[n]["d_mm"] = round(ear_gap_mm(n, vs), 1)
 
     ic = float(np.linalg.norm(verts[refs["en_l"]] - verts[refs["en_r"]]) * 1000)
     if not INTERCANTHAL_RANGE_MM[0] <= ic <= INTERCANTHAL_RANGE_MM[1]:
@@ -446,7 +576,8 @@ def fit(views: dict, steps_rigid: int = STEPS_RIGID, steps_shape: int = STEPS_SH
     timings["total"] = time.perf_counter() - t_start
     return FitResult(vertices=verts, beta=b, psi=p, view_names=list(names), K=np.array(Ks), R=np.array(Rs),
                      t=np.array(ts), reproj_px=np.array(err, dtype=np.float32), intercanthal_mm=ic,
-                     timings=timings, warnings=warnings, oval_px=np.array(oerr, dtype=np.float32))
+                     timings=timings, warnings=warnings, oval_px=np.array(oerr, dtype=np.float32), ear=ear_info,
+                     head_depth_mm=shift)
 
 
 def _vertex_normals(v: np.ndarray, f: np.ndarray) -> np.ndarray:
@@ -567,7 +698,12 @@ def main(argv=None) -> int:
               f"iç göz köşeleri {res.intercanthal_mm:.1f} mm")
         for k, n in enumerate(res.view_names):
             ov = "" if res.oval_px is None or not np.isfinite(res.oval_px[k]) else f"  oval {res.oval_px[k]:5.2f} px"
+            e = res.ear.get(n)
+            ov += "" if e is None else f"  kulak arka kenarı {e['d0_mm']:+.0f} → {e['d_mm']:+.0f} mm" + (
+                "" if e["used"] else f" (kullanılmadı: {e.get('note', '')})")
             print(f"   {n:8s} hata {res.reproj_px[k]:5.2f} px{ov}")
+        if res.ear:
+            print(f"   kafa derinliği {res.head_depth_mm:+.1f} mm (kafanın arkası geriye)")
             imwrite(REPO_ROOT / "out" / "debug" / f"fit_{d.name}_{n}.jpg", debug_overlay(pr.views[n], res, k))
         for w in pr.warnings + res.warnings:
             print("   uyarı:", w)

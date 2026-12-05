@@ -161,14 +161,18 @@ def run(job_dir: str, images: dict[str, str], progress_cb) -> dict:
         "views": [{"name": n, "width": int(pr.views[n].image.shape[1]), "height": int(pr.views[n].image.shape[0]),
                    "K": res.K[k].round(3).tolist(), "R": res.R[k].round(6).tolist(), "t": res.t[k].round(6).tolist(),
                    "reproj_px": round(float(res.reproj_px[k]), 2),
-                   "oval_px": oval[k]} for k, n in enumerate(res.view_names)],
+                   "oval_px": oval[k],
+                   # ±90°: kulak arka kenarı farkı (fotoğraf − model, mm), kafa derinliği düzeltmesinden önce / sonra
+                   "ear": _jsonable(getattr(res, "ear", {}).get(n))} for k, n in enumerate(res.view_names)],
         "accuracy": {"reproj_px_mean": round(float(np.mean(res.reproj_px)), 2),
                      # yanak/çene ovali noktalarının model yüz sınırına ortalama uzaklığı (ön / 45° görüşler)
                      "oval_px_mean": round(float(np.mean(oval_ok)), 2) if oval_ok else None,
                      # burun profil siluetinin fotoğraftan ortalama farkı (±90° görüşler, nasion → subnasale)
                      "silhouette_err_mm": (round(nres.silhouette_err_mm_mean, 2)
                                            if nres is not None and nres.silhouette_err_mm else None),
-                     "intercanthal_mm": round(res.intercanthal_mm, 1)},
+                     "intercanthal_mm": round(res.intercanthal_mm, 1),
+                     # kulak ve kafanın arkası bu kadar geriye kaydırıldı (fit.HEAD_DEPTH_*; 0 = düzeltme yok)
+                     "head_depth_mm": round(float(getattr(res, "head_depth_mm", 0.0)), 1)},
         "nose": None if nres is None else {
             "silhouette_err_mm": {n: {"flame": round(a, 2), "nose": round(b, 2)}
                                   for n, (a, b) in nres.silhouette_err_mm.items()},
@@ -184,6 +188,19 @@ def run(job_dir: str, images: dict[str, str], progress_cb) -> dict:
 
 
 # ------------------------------------------------------------------ yedek dışa aktarma
+def _jsonable(x):
+    """numpy sayıları / iç içe sözlükler → JSON'a yazılabilir."""
+    if isinstance(x, dict):
+        return {k: _jsonable(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [_jsonable(v) for v in x]
+    if isinstance(x, (np.bool_, bool)):
+        return bool(x)
+    if isinstance(x, (np.floating, np.integer)):
+        return x.item()
+    return x
+
+
 def _export_simple(job_dir: Path, res, views: dict, step, fallback) -> None:
     """export.run çökerse: basit projeksiyon dokusu (open3d gerekmez), GLB ve tools.json."""
     from backend import export, tools

@@ -231,6 +231,12 @@ Bu yüzden sıra önemli değildir. Başka araç aktif değilken ağırlığı 1
      kayan nokta-eğri mesafesiyle bağlanır. Ön görüşte hepsi; 45°'de yakın taraf + çene (uzak taraf kapalı).
    - `‖β‖²` ve `‖ψ‖²` önselleri
 3. 90° görüşlerde MediaPipe zayıf kalır. Bu görüşlerde landmark ağırlığı düşürülür ve görüş sadece `nose.py`'deki profil kaybına girer.
+4. Kafa derinliği (burun ucu → kulak): hiçbir kayıp belirlemez, β önseli ortalama kafada tutar; test kişilerinde model
+   kulağı 90° fotoğrafta gerçek kulağın 2–3 cm önüne düşüyor, doku orada hayalet kulak bırakıyordu. Fit'ten sonra
+   90° fotoğraflarda kulak kepçesinin arka kenarı (yüz derisi sınıfının kulak hizasında arkaya en çok uzandığı yer)
+   modelinkiyle karşılaştırılır; fark kadar kulak ve kafanın arka-yan kısmı model ekseninde kaydırılır. Yüz maskesi
+   (burun, landmark'lar, çene hattı) ve kulak memesinin altındaki boyun birebir aynı kalır: burun ve fit hataları
+   değişmez. İki yan 10 mm'den fazla ayrışırsa (profil kamera duruşu şüpheli) düzeltme yapılmaz.
 
 **`nose.py`**
 - Burun maskesindeki vertex'lere `δ` (N×3) offset'i eklenir.
@@ -369,8 +375,8 @@ Ayrıntılı görev dağılımı `docs/roadmap/` altındaki kişisel dosyalardad
 - `backend/photo_warp.py → warp(job, view, values) -> np.ndarray`. Yer değiştirmeler `tools.py → apply_tools()` (Eren'in Python referansı) ile hesaplanır, görüntü dışında ayrı bir araç matematiği yazılmaz.
 
 ### 10.3 Fotoğraf üstü bindirme / kişiye özgülük kanıtı (Muhammet verir, Salih gösterir)
-- `report.json → views: [{name, width, height, K, R, t, reproj_px, oval_px}]` (fotoğrafın küçültülmüş boyutuna göre; `oval_px` ±90°'de `null`).
-- `report.json → accuracy: {reproj_px_mean, oval_px_mean, silhouette_err_mm, intercanthal_mm}`. `oval_px_mean`: yanak/çene hattı noktalarının model yüz sınırına ortalama uzaklığı.
+- `report.json → views: [{name, width, height, K, R, t, reproj_px, oval_px, ear}]` (fotoğrafın küçültülmüş boyutuna göre; `oval_px` ±90°'de `null`). `ear` yalnız ±90°'de: `{photo_px, d0_mm, d_mm, used, note?}`, kulak arka kenarı farkı (fotoğraf − model, + : fotoğraftaki kulak daha geride), kafa derinliği düzeltmesinden önce / sonra.
+- `report.json → accuracy: {reproj_px_mean, oval_px_mean, silhouette_err_mm, intercanthal_mm, head_depth_mm}`. `oval_px_mean`: yanak/çene hattı noktalarının model yüz sınırına ortalama uzaklığı. `head_depth_mm`: kulak ve kafanın arkasının geriye kaydırılma miktarı (0 = düzeltme yok).
 - Ön yüz bu kamerayla mesh'i fotoğrafın üstüne çizer (dönüşüm formülü Salih'in yol haritasında).
 
 ### 10.4 Hazır şablonlar (Eren tanımlar, Salih gösterir)
