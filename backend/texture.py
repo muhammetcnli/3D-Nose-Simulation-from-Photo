@@ -7,6 +7,8 @@ Adimlar (texel basina):
   4. agirlik = max(0, cos(normal, bakis))^3 x yuz maskesi (15 px asindirilmis + yumusatilmis)
   5. agirlikli ortalama; gorulmeyen yerler ortalama tene yumusak gecer
   6. UV adalari arasi bosluk push-pull ile doldurulur (bilineer filtrede dikis izi olmasin)
+  Kulak, boyun ve kafanin yani herkes icin genel kuralla (GENERIC_*): fotograf rengi yerine yuz kenarinin ten
+  rengi (kayan fit cift kulak / sac / yaka lekesi yapmasin). Yuz maskesi ve burun bundan etkilenmez.
 
 Kullanim:
   python -m backend.texture out/<kisi>      fit.npz'den doku + debug gorselleri
@@ -41,6 +43,20 @@ PROFILE_NEAR, PROFILE_FAR, PROFILE_MIN = 0.015, 0.035, 0.1
 # oturanlar 0.00-0.68 (mesh saca / arka plana kaymis). Kamera 90 yerine ~60 dereceye donup yine deriye dusen
 # gorusler (FEI 31) bununla yakalanmaz; o fit'in isi.
 AGREE_LO, AGREE_HI = 0.70, 0.82
+# Yuz disi (kulak, boyun, kafanin yani) herkes icin genel kural. Bu bolgelerde fit 1-2 cm kayabilir: fotograftaki
+# kulak model kulagina ve yanindaki kafa derisine kayik boyanir (cift / hayalet kulak), sac ve yaka rengi bulasir.
+# Puanda onemli olan yuz ve burun; yuz maskesindeki texel'ler bu kuraldan hic etkilenmez.
+#  - kulak ve boyun (GENERIC_MASKS) fotograftan renk almaz: yuz kenarinin ten rengi (GENERIC_TONE_*)
+#  - yuz maskesi disinda fotografin ten pikselleri (seg yuz / vucut derisi) kendi rengi yerine bu ten rengini,
+#    sac pikselleri kendi rengini verir; kiyafet ve arka plan hic vermez
+#  - gecisler yumusak: bolgeye / yuz maskesine uzakliga gore GENERIC_RAMP, GENERIC_FACE_RAMP
+GENERIC_MASKS = ("left_ear", "right_ear", "neck", "boundary")
+GENERIC_RAMP = 0.010        # m: kulak / boyun maskesinden bu uzaklikta fotograf tam
+GENERIC_FACE_RAMP = 0.010   # m: yuz maskesinden bu uzaklikta (disari) ten pikselleri tamamen ten rengine
+GENERIC_SIDE = (0.035, 0.050)  # m: kulaga bu uzakliga kadar kafanin yani (ten -> ten rengi), sonrasi fotograf (alin, tepe)
+GENERIC_TONE_BAND = 0.06    # m: ten rengi kulaklara bu uzakliktaki yuz texel'lerinden (yanak, sakal / golge eleniyor)
+GENERIC_TONE_Q = (0.5, 0.9) # parlaklik yuzdelikleri: sakal / golge (koyu) ve parlama disarida
+SEG_HAIR, SEG_BODY, SEG_FACE = 1, 2, 3   # preprocess.SEG_* (seg_masks PNG degerleri)
 
 
 # ----------------------------------------------------------------------------- yardimcilar
@@ -61,6 +77,8 @@ def load_fit(fit_path: Path) -> dict:
     fit["masks"] = [imread(resolve(p), cv2.IMREAD_GRAYSCALE) for p in fit["face_masks"]]
     if "person_masks" in fit:
         fit["person"] = [imread(resolve(p), cv2.IMREAD_GRAYSCALE) for p in fit["person_masks"]]
+    if "seg_masks" in fit and all(str(p) for p in fit["seg_masks"]):
+        fit["seg"] = [imread(resolve(p), cv2.IMREAD_GRAYSCALE) for p in fit["seg_masks"]]
     return fit
 
 
@@ -240,6 +258,19 @@ def bake_views(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict
     face = np.zeros(len(verts), bool)
     face[flame_mask("face")] = True
     face_t = face[tri].all(1)
+    generic = len(verts) == 5023 and all(v.get("seg") is not None for v in views)   # FLAME mesh + seg haritalari
+    if generic:
+        sm = lambda x: (lambda c: c * c * (3 - 2 * c))(np.clip(x, 0.0, 1.0))
+        reg = np.unique(np.concatenate([flame_mask(k) for k in GENERIC_MASKS]))
+        d_reg = cKDTree(verts[reg]).query(verts, k=1)[0]
+        keep = (sm(d_reg / GENERIC_RAMP)[tri] * b).sum(1)              # 0: kulak / boyun, 1: fotograf
+        ears = np.concatenate([flame_mask("left_ear"), flame_mask("right_ear")])
+        d_ear = cKDTree(verts[ears]).query(verts, k=1)[0]
+        face_v = sm(1.0 - cKDTree(verts[face]).query(verts, k=1)[0] / GENERIC_FACE_RAMP)
+        side_v = sm((GENERIC_SIDE[1] - d_ear) / (GENERIC_SIDE[1] - GENERIC_SIDE[0]))
+        out_t = (((1.0 - face_v) * side_v)[tri] * b).sum(1)              # 0: yuz maskesi / alin / tepe, 1: kafanin yani
+        band_t = face_t & ((d_ear[tri] * b).sum(1) < GENERIC_TONE_BAND)
+        tone_w = np.zeros(len(P))
     t1 = time.perf_counter()
 
     acc = np.zeros((len(P), 3))
@@ -270,29 +301,55 @@ def bake_views(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict
         if v.get("person") is not None:                          # sac / kulak dusuk agirlikla (boyun haric)
             mp = render.sample_bilinear(soft_mask(v["person"]), u, y)
             m = np.maximum(m, PERSON_W * mp * person_ok)
+        ts = None
+        if generic:                                              # yuz disi: ten -> ten rengi, sac -> kendi rengi
+            kb = 2 * MASK_BLUR + 1
+            skin_m = cv2.GaussianBlur(np.isin(v["seg"], (SEG_FACE, SEG_BODY)).astype(np.float32), (kb, kb),
+                                      MASK_BLUR / 2.0)
+            skin_m = render.sample_bilinear(skin_m, u, y)
+            hair_m = PERSON_W * render.sample_bilinear(
+                soft_mask(np.where(v["seg"] == SEG_HAIR, 255, 0).astype(np.uint8)), u, y)
+            m = (1.0 - out_t) * m + out_t * np.maximum(skin_m, hair_m)
+            ts = np.clip(out_t * skin_m / np.maximum(m, 1e-6), 0.0, 1.0)  # agirligin ten rengine giden payi
         geo = np.where(vis & photo_ok, cos ** POW, 0.0)          # maskesiz agirlik (uyum olcumu icin)
         if "90" in str(v["name"]):
             geo *= profile_w
         w = geo * m
         info["agreement"][v["name"]] = view_agreement(geo, face_t, v["mask"], u, y)
         sel = w > 1e-4
-        per_view.append((v["name"], sel, w[sel], render.sample_bilinear(v["image"], u[sel], y[sel])))
+        per_view.append((v["name"], sel, w[sel], render.sample_bilinear(v["image"], u[sel], y[sel]),
+                         None if ts is None else ts[sel]))
         if debug:
             wm = np.zeros((S, S), np.float32)
             wm[rr, cc] = w
             info["weights"][v["name"]] = wm
-    for name, sel, ws, col in per_view:
+    for name, sel, ws, col, tsel in per_view:
         a = info["agreement"][name]
         k = 1.0 if name == "front" else float(np.clip((a - AGREE_LO) / (AGREE_HI - AGREE_LO), 0.0, 1.0))
         k = k * k * (3 - 2 * k)                                  # smoothstep
         info["view_factor"][name] = k
         if k > 0:
-            acc[sel] += (k * ws)[:, None] * col
+            if tsel is None:
+                acc[sel] += (k * ws)[:, None] * col
+            else:
+                acc[sel] += (k * ws * (1.0 - tsel))[:, None] * col
+                tone_w[sel] += k * ws * tsel
             wsum[sel] += k * ws
         info["coverage"][name] = float(sel.mean()) if k > 0 else 0.0
     t2 = time.perf_counter()
 
     seen = wsum > 1e-4
+    if generic:                                                 # yuz kenarinin ten rengi (yuz texel'lerinde tone_w = 0)
+        band = seen & band_t
+        src = band if band.sum() > 200 else seen & face_t
+        tone = np.array([200.0, 160.0, 140.0])
+        if src.sum() > 10:
+            c = acc[src] / wsum[src, None]
+            lum = c @ np.array([0.299, 0.587, 0.114])
+            lo, hi = np.quantile(lum, GENERIC_TONE_Q)
+            tone = c[(lum >= lo) & (lum <= hi)].mean(0)
+        acc += tone_w[:, None] * tone[None]
+        info["generic_tone"] = tone
     # Gorulmeyen yerlerin dolgu rengi: yalniz yuz (ten) bolgesinin ortalamasi, sac karismasin
     skin = seen & face[tri].all(1)
     src = skin if skin.sum() > 1000 else seen
@@ -301,6 +358,8 @@ def bake_views(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict
     # gorulmeyen -> komsu gorulen renklerin mesh uzerinde yayilimi (dudak arasi, burun deligi, kafa arkasi)
     fill = mesh_fill(len(verts), faces, tri, b, acc, wsum, seen, mean)
     col = (acc + PRIOR * fill) / (wsum + PRIOR)[:, None]      # yumusak gecis
+    if generic:
+        col = keep[:, None] * col + (1.0 - keep)[:, None] * tone[None]
     tex = np.zeros((S, S, 3), np.float32)
     tex[rr, cc] = col
     tex = push_pull(tex, valid)
@@ -312,7 +371,8 @@ def bake_views(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict
 def views_from_fit(fit: dict) -> list[dict]:
     return [{"name": str(n), "K": fit["K"][i], "R": fit["R"][i], "t": fit["t"][i],
              "image": fit["images"][i], "mask": fit["masks"][i],
-             "person": fit["person"][i] if "person" in fit else None} for i, n in enumerate(fit["view_names"])]
+             "person": fit["person"][i] if "person" in fit else None,
+             "seg": fit["seg"][i] if "seg" in fit else None} for i, n in enumerate(fit["view_names"])]
 
 
 def write_debug(prefix: str, verts: np.ndarray, faces: np.ndarray, uvd: dict, tex: np.ndarray, info: dict) -> None:
