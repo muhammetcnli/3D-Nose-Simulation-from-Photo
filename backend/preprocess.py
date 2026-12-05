@@ -64,6 +64,14 @@ MP_NOSE_INNER = (1, 3, 4, 5, 6, 19, 20, 44, 45, 48, 51, 59, 60, 75, 79, 94, 99, 
 NOSE_DILATE_FRAC = 0.003     # burun maskesi genişletmesi (uzun kenarın oranı, 1600 px'te ~5 px)
 HEAD_CROP_MARGIN = 1.3       # ikinci segmentasyon geçişi için baş kutusunun büyütülmesi
 
+# Google'ın resmi MediaPipe modelleri (Apache 2.0), assets/flame/ altına (boyut: 3 758 596 ve 16 371 837 bayt)
+MP_MODEL_URLS = {
+    "face_landmarker.task": "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/"
+                            "float16/1/face_landmarker.task",
+    "selfie_multiclass_256x256.tflite": "https://storage.googleapis.com/mediapipe-models/image_segmenter/"
+                                        "selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite",
+}
+
 # OpenGL (MediaPipe kamera) → OpenCV kamera
 _GL2CV = np.diag([1.0, -1.0, -1.0])
 
@@ -238,6 +246,9 @@ class Preprocessor:
 
         assets_dir = Path(assets_dir)
         self._mp = mp
+        missing = [f"{n}  ←  {u}" for n, u in MP_MODEL_URLS.items() if not (assets_dir / n).exists()]
+        if missing:
+            raise FileNotFoundError(f"MediaPipe modeli eksik, {assets_dir} altına indirin:\n  " + "\n  ".join(missing))
         # Dosya yolu yerine bayt: Windows'ta ASCII dışı yol (ör. "Canlı") MediaPipe'ı bozabiliyor.
         lm_buf = (assets_dir / "face_landmarker.task").read_bytes()
         sg_buf = (assets_dir / "selfie_multiclass_256x256.tflite").read_bytes()

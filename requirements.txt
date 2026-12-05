@@ -9,6 +9,9 @@
 # Model dosyaları repoda yok, assets/flame/ altına elle konur (bkz. docs/roadmap/muhammet.md):
 #   flame2023_Open.pkl, FLAME_masks.pkl, mediapipe_landmark_embedding.npz,
 #   face_landmarker.task, selfie_multiclass_256x256.tflite
+# MediaPipe modelleri Google'ın resmi adresinden (PowerShell, repo kökünde):
+#   Invoke-WebRequest https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task -OutFile assets/flame/face_landmarker.task
+#   Invoke-WebRequest https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite -OutFile assets/flame/selfie_multiclass_256x256.tflite
 
 torch>=2.4
 numpy>=1.26
