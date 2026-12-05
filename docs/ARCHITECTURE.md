@@ -82,6 +82,8 @@ v = fy · x_cam.y / x_cam.z + cy     (görüntü y'si aşağı)
 | `t` | (V, 3) float32 | Model → kamera ötelemesi |
 | `image_paths` | (V,) str | EXIF'e göre döndürülmüş RGB görüntüler (`out/<kisi>/views/<ad>.png`) |
 | `face_masks` | (V,) str | Yüz derisi + burun maskesi PNG yolları (0/255), aynı boyutta |
+| `person_masks` | (V,) str | Kişi maskesi PNG yolları (0/255): saç, ten, kıyafet birlikte |
+| `seg_masks` | (V,) str | Sınıf haritası PNG yolları (`<ad>_seg.png`, tek kanal): 0 arka plan, 1 saç, 2 vücut derisi (boyun), 3 yüz derisi (kulak ve sakal dahil), 4 kıyafet, 5 diğer. Kişi dışı 0. Eski fit.npz'lerde yok |
 | `reproj_px` | (V,) float32 | Görüş başına ortalama landmark hatası (piksel) |
 
 Görüş adlandırması şartnameye ve `data/test-biz/README.md`'ye uyar: `right45` = kişi başını **kendi sağına** çevirmiş,

@@ -8,6 +8,8 @@
 - landmarks (478, 3) piksel (x, y) + MediaPipe göreli z (piksel ölçeğinde); güvenilmezse None
 - R_init (3, 3): model → kamera (OpenCV) dönüşümünün başlangıç tahmini, yaw / pitch (derece)
 - person_mask, face_mask (yüz derisi ∪ burun), nose_mask, head_mask: uint8 0/255
+- seg (H, W) uint8 sınıf haritası: 0 arka plan, 1 saç, 2 vücut derisi (boyun), 3 yüz derisi (kulak ve sakal
+  dahil), 4 kıyafet, 5 diğer. Kişi maskesi dışı 0. Dokuda bölge kuralları için (kafa derisi ← saç, boyun ← vücut)
   burun maskesi: ön/45°'de MediaPipe mesh üçgenlerinden, profilde nasion-subnasale arası profil bölgesi
 - profile (H,): ±90° görüşlerde satır başına yüzün en dış x'i (burunun baktığı yön), yoksa NaN
 - profile_points: ±90° görüşlerde profil eğrisinden pronasale, nasion, glabella, subnasale, labrale_sup (x, y)
@@ -129,6 +131,7 @@ class ViewData:
     head_mask: np.ndarray | None = None
     face_mask: np.ndarray | None = None
     nose_mask: np.ndarray | None = None
+    seg: np.ndarray | None = None                        # sınıf haritası (SEG_*), kişi dışı SEG_BG; dokuda bölge kuralları için
     profile: np.ndarray | None = None
     profile_points: dict = field(default_factory=dict)   # ±90°: pronasale, glabella, nasion, subnasale, labrale_sup (x, y)
     facing_left: bool | None = None                      # ±90°: burun görüntünün solunda mı
@@ -280,6 +283,7 @@ class Preprocessor:
         head = _largest_component(head) if head.any() else head
         face_skin = np.where((cat == SEG_FACE) & (person > 0), 255, 0).astype(np.uint8)
         vd.person_mask, vd.head_mask = person, head
+        vd.seg = np.where(person > 0, cat, SEG_BG).astype(np.uint8)   # arkadaki başka kişiler atılır
 
         # landmark
         res = self.landmarker.detect(mp_img)
@@ -474,7 +478,8 @@ def get_preprocessor() -> Preprocessor:
 
 # ------------------------------------------------------------------- çıktılar
 def save_views(result: PreprocessResult, out_dir: str | Path) -> dict[str, dict[str, str]]:
-    """out_dir/views/<ad>.png, <ad>_mask.png (yüz derisi ∪ burun), <ad>_person.png. Repo köküne göreli yollar."""
+    """out_dir/views/<ad>.png, <ad>_mask.png (yüz derisi ∪ burun), <ad>_person.png, <ad>_seg.png (sınıf haritası,
+    değerler SEG_*). Repo köküne göreli yollar."""
     vdir = Path(out_dir) / "views"
     vdir.mkdir(parents=True, exist_ok=True)
     paths = {}
@@ -483,6 +488,9 @@ def save_views(result: PreprocessResult, out_dir: str | Path) -> dict[str, dict[
         imwrite(p["image"], cv2.cvtColor(v.image, cv2.COLOR_RGB2BGR))
         imwrite(p["mask"], v.face_mask)
         imwrite(p["person"], v.person_mask)
+        if v.seg is not None:
+            p["seg"] = vdir / f"{n}_seg.png"
+            imwrite(p["seg"], v.seg)
         paths[n] = {k: _rel(x) for k, x in p.items()}
     return paths
 

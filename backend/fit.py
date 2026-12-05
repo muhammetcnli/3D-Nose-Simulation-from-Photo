@@ -474,6 +474,7 @@ def save_fit(path: str | Path, res: FitResult, view_paths: dict, vertices_flame:
         image_paths=np.array([view_paths[n]["image"] for n in names]),
         face_masks=np.array([view_paths[n]["mask"] for n in names]),
         person_masks=np.array([view_paths[n]["person"] for n in names]),
+        seg_masks=np.array([view_paths[n].get("seg", "") for n in names]),   # sınıf haritası (preprocess.SEG_*)
         reproj_px=res.reproj_px.astype(np.float32),
         beta=res.beta.astype(np.float32), psi=res.psi.astype(np.float32),
         intercanthal_mm=np.float32(res.intercanthal_mm),
