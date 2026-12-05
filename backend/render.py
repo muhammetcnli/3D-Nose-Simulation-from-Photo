@@ -69,6 +69,42 @@ def raycast(verts: np.ndarray, faces: np.ndarray, cam: dict) -> dict:
     }
 
 
+def sample_bilinear(img: np.ndarray, x: np.ndarray, y: np.ndarray, border=0) -> np.ndarray:
+    """Goruntuyu (H,W[,C]) piksel koordinatlarinda bilineer orneklenir. x, y: ayni sekilli diziler.
+
+    cv2.remap'in harita boyutu siniri olmasin diye duz diziyi 2048 sutunlu bir tabloya katlar.
+    """
+    import cv2
+    shape = x.shape
+    n = x.size
+    cols = 2048
+    rows = (n + cols - 1) // cols
+    mx = np.full(rows * cols, -1e4, np.float32)
+    my = np.full(rows * cols, -1e4, np.float32)
+    mx[:n], my[:n] = x.ravel() - 0.5, y.ravel() - 0.5     # piksel merkezi = tam sayi + 0.5
+    src = img.astype(np.float32) if img.dtype != np.float32 else img
+    out = cv2.remap(src, mx.reshape(rows, cols), my.reshape(rows, cols), cv2.INTER_LINEAR,
+                    borderMode=cv2.BORDER_CONSTANT, borderValue=border)
+    out = out.reshape(rows * cols, -1)[:n]
+    return out.reshape(shape + ((img.shape[2],) if img.ndim == 3 else ()))
+
+
+def render_textured(verts: np.ndarray, faces: np.ndarray, uv: np.ndarray, faces_uv: np.ndarray,
+                    texture_rgb: np.ndarray, view: str, size: int = 512, lit: bool = False) -> np.ndarray:
+    """Dokulu render (BGR uint8). uv OpenGL duzeninde (v yukari), doku satir 0 = v=1."""
+    hit = raycast(verts, faces, camera(view, size))
+    fid = hit["face_id"]
+    ok = fid >= 0
+    tuv = (uv[faces_uv[fid[ok]]] * hit["bary"][ok][:, :, None]).sum(1)
+    S = texture_rgb.shape[0]
+    col = sample_bilinear(texture_rgb, tuv[:, 0] * S, (1.0 - tuv[:, 1]) * S)
+    img = np.full((size, size, 3), 255.0, np.float32)
+    img[ok] = col[:, ::-1]                                    # RGB -> BGR
+    if lit:
+        img[ok] *= shade(hit)[ok][:, None]
+    return img.clip(0, 255).astype(np.uint8)
+
+
 def shade(hit: dict) -> np.ndarray:
     """Kamera yonunden isikla gri golgeleme (H,W) 0..1, bos piksel 1 (beyaz)."""
     lam = np.abs((hit["normal"] * hit["ray_dir"]).sum(-1))

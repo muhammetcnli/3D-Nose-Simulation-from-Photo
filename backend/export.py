@@ -70,13 +70,66 @@ def mock_texture(uvd: dict, faces: np.ndarray, masks: dict) -> np.ndarray:
     return img.clip(0, 255).astype(np.uint8)
 
 
+def run(fit_dir: Path, out_dir: Path | None = None) -> dict:
+    """fit.npz -> doku -> model.glb + tools.json + report.json. Pipeline bunu cagirir.
+
+    Doku basarisiz olursa duz ten rengine duser (ARCHITECTURE.md bolum 6), model her zaman yazilir.
+    Donus: report sozlugu (report.json ile ayni).
+    """
+    from backend import texture
+    from backend.uv import load_template
+    fit_dir = Path(fit_dir)
+    out_dir = Path(out_dir) if out_dir else fit_dir
+    t0 = time.perf_counter()
+    _, _, masks = load_template()
+    uvd = load_uv()
+    refs = tools.load_refs()
+    report: dict = {"fallbacks": [], "warnings": [], "timings": {}}
+
+    fit = texture.load_fit(fit_dir)
+    verts = fit["vertices"].astype(np.float64)
+    faces = fit["faces"].astype(np.int64)
+    t1 = time.perf_counter()
+    try:
+        tex, info = texture.bake(verts, faces, uvd, texture.views_from_fit(fit), debug=False)
+        report["texture"] = {"seen": round(info["seen"], 4),
+                             "coverage": {k: round(c, 4) for k, c in info["coverage"].items()}}
+    except Exception as e:                                  # Kisi 1 asla cokmez: duz ten rengi
+        S = int(uvd["tex_size"])
+        tex = np.empty((S, S, 3), np.uint8)
+        tex[:] = (205, 165, 145)
+        report["fallbacks"].append("texture")
+        report["warnings"].append(f"Doku üretilemedi, düz ten rengi kullanıldı ({type(e).__name__}).")
+    t2 = time.perf_counter()
+
+    ng = write_glb(out_dir / "model.glb", verts, uvd, tex)
+    tj = tools_json(verts, faces, masks, refs, uvd)
+    (out_dir / "tools.json").write_text(json.dumps(tj, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    t3 = time.perf_counter()
+
+    icd = float(np.linalg.norm(verts[refs["en_l"]] - verts[refs["en_r"]]) * 1000)
+    report["intercanthal_mm"] = round(icd, 2)
+    if not 28 <= icd <= 38:
+        report["warnings"].append(f"İç göz köşeleri arası {icd:.1f} mm (beklenen 28–38): ölçek şüpheli.")
+    report["vertex_count"] = ng
+    report["timings"] = {"load": round(t1 - t0, 3), "texture": round(t2 - t1, 3), "export": round(t3 - t2, 3)}
+    (out_dir / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    return report
+
+
 def main() -> None:
     from backend.uv import load_template
     ap = argparse.ArgumentParser(description="GLB + tools.json")
-    ap.add_argument("--mock", action="store_true", help="sablon bastan out/mock/ uret")
+    ap.add_argument("fit_dir", nargs="?", help="fit.npz iceren klasor (out/<kisi>)")
+    ap.add_argument("--mock", action="store_true", help="sablon bastan out/mock/ uret (gri doku)")
     args = ap.parse_args()
+    if args.fit_dir:
+        rep = run(Path(args.fit_dir))
+        print(json.dumps(rep, ensure_ascii=False, indent=2))
+        print(f"yazildi: {Path(args.fit_dir) / 'model.glb'}, tools.json, report.json")
+        return
     if not args.mock:
-        ap.error("simdilik sadece --mock")
+        ap.error("fit_dir ya da --mock")
     t0 = time.perf_counter()
     v, f, masks = load_template()
     uvd = load_uv()

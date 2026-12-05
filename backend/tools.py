@@ -22,8 +22,9 @@ NOSE_REFS_JSON = config.ASSETS / "nose_refs.json"
 
 # id, etiket, birim, min, max, op, eksen, merkez(ler), r_in, r_out (mm), referans gorunum, scale_x referans cifti
 TOOL_SPECS = [
+    # Merkez tek nokta degil sirt cizgisi (nasion->pronasale arasi %30-%75): sirt cukurlasmadan duzlesir.
     dict(id="dorsal_hump", label="Sırt kemeri", unit="mm", min=-4, max=2, op="translate", axis=[0, 0, 1],
-         centers=["rhinion"], r=(3, 11), view="right90"),
+         centers=["dorsal_line"], r=(3, 10), view="right90"),
     dict(id="tip_projection", label="Uç çıkıklığı", unit="mm", min=-4, max=4, op="translate", axis=[0, 0, 1],
          centers=["pronasale"], r=(3, 14), view="right90"),
     # Sag el kuralinda +X etrafinda pozitif donus ucu ASAGI indirir; "+ = uc yukari" icin eksen -X.
@@ -34,7 +35,7 @@ TOOL_SPECS = [
     dict(id="alar_base", label="Kanat tabanı genişliği", unit="mm", min=-4, max=2, op="scale_x",
          centers=["alar_l", "alar_r"], r=(3, 10), view="bottom", ref_pair=("alar_l", "alar_r")),
     dict(id="dorsum_width", label="Sırt genişliği", unit="mm", min=-2, max=2, op="scale_x",
-         centers=["rhinion"], r=(4, 12), view="front", ref_pair=("dorsum_l", "dorsum_r")),
+         centers=["dorsal_line"], r=(4, 10), view="front", ref_pair=("dorsum_l", "dorsum_r")),  # sirt boyunca, bogum yok
 ]
 
 
@@ -143,17 +144,47 @@ def smoothstep(a: float, b: float, x: np.ndarray) -> np.ndarray:
     return t * t * (3 - 2 * t)
 
 
-def build(v: np.ndarray, f: np.ndarray, masks: dict, refs: dict[str, int], flame_index: np.ndarray) -> list[dict]:
-    """6 aracin tools.json girdileri (GLB vertex indeksleri ve agirliklariyla)."""
+def dorsal_line(v: np.ndarray, refs: dict[str, int], t0: float = 0.30, t1: float = 0.75) -> list[int]:
+    """Sirt cizgisi: orta hatta (|x| < 2 mm), nasion->pronasale yuksekliginin t0..t1 arasindaki en ondeki vertex'ler."""
+    na, pr = v[refs["nasion"]], v[refs["pronasale"]]
+    y_hi, y_lo = na[1] + t0 * (pr[1] - na[1]), na[1] + t1 * (pr[1] - na[1])
+    c = np.nonzero((np.abs(v[:, 0]) < 2 * MM) & (v[:, 2] > 0.02) & (v[:, 1] <= y_hi) & (v[:, 1] >= y_lo))[0]
+    # her 1 mm y diliminde en ondeki (dis yuzey) vertex
+    best: dict[int, int] = {}
+    for i in c:
+        b = int(np.floor(v[i, 1] / MM))
+        if b not in best or v[i, 2] > v[best[b], 2]:
+            best[b] = int(i)
+    return sorted(best.values())
+
+
+def tool_weights(v: np.ndarray, f: np.ndarray, masks: dict, refs: dict[str, int]) -> dict[str, tuple[np.ndarray, float]]:
+    """Arac basina FLAME vertex agirliklari ve maske disinda kesilen en buyuk agirlik (basamak teshisi)."""
     graph = edge_graph(v, f)
     region = dilate(masks["nose"], graph, rings=3)
+    out = {}
+    for spec in TOOL_SPECS:
+        centers = [i for c in spec["centers"] for i in (dorsal_line(v, refs) if c == "dorsal_line" else [refs[c]])]
+        r_in, r_out = spec["r"][0] * MM, spec["r"][1] * MM
+        d = dijkstra(graph, indices=centers, limit=4 * r_out).min(0)   # simetrik: merkezlerin minimumu
+        if "ref_pair" in spec:
+            # Kisiye gore: referans noktalari tam agirlik bolgesinde kalsin (w = 1), gecis genisligi ayni.
+            d_ref = max(d[refs[n]] for n in spec["ref_pair"])
+            grow = max(0.0, d_ref + 0.5 * MM - r_in)
+            r_in, r_out = r_in + grow, r_out + grow
+        w = 1.0 - smoothstep(r_in, r_out, d)
+        cut = float(w[~region].max(initial=0.0))
+        w[~region] = 0.0
+        out[spec["id"]] = (w, cut)
+    return out
+
+
+def build(v: np.ndarray, f: np.ndarray, masks: dict, refs: dict[str, int], flame_index: np.ndarray) -> list[dict]:
+    """6 aracin tools.json girdileri (GLB vertex indeksleri ve agirliklariyla)."""
+    weights = tool_weights(v, f, masks, refs)
     out = []
     for spec in TOOL_SPECS:
-        centers = [refs[c] for c in spec["centers"]]
-        r_in, r_out = spec["r"][0] * MM, spec["r"][1] * MM
-        d = dijkstra(graph, indices=centers, limit=2 * r_out).min(0)   # simetrik: merkezlerin minimumu
-        w = 1.0 - smoothstep(r_in, r_out, d)
-        w[~region] = 0.0
+        w = weights[spec["id"]][0]
         w_g = w[flame_index]
         sel = np.nonzero(w_g > 1e-4)[0]
         tool = {k: spec[k] for k in ("id", "label", "unit", "min", "max", "op", "view")}
@@ -163,8 +194,12 @@ def build(v: np.ndarray, f: np.ndarray, masks: dict, refs: dict[str, int], flame
         if spec["op"] == "rotate":
             tool["pivot"] = v[refs[spec["pivot"]]].round(6).tolist()
         if spec["op"] == "scale_x":
+            # Agirlikli etkin genislik: referans noktalarinin agirligi 1'in altinda kalsa da
+            # genislik tam 'value' mm degisir (d.x = w * value / ref * x).
             a, b = spec["ref_pair"]
-            tool["ref_width_mm"] = round(abs(v[refs[a], 0] - v[refs[b], 0]) / MM, 3)
+            ia, ib = refs[a], refs[b]
+            tool["ref_pair"] = [a, b]                           # on yuz cifti tahmin etmesin (Salih)
+            tool["ref_width_mm"] = round(abs(w[ia] * v[ia, 0] - w[ib] * v[ib, 0]) / MM, 4)
         tool["idx"] = sel.tolist()
         tool["w"] = np.round(w_g[sel], 4).tolist()
         out.append(tool)
@@ -206,6 +241,83 @@ def apply_tools(verts: np.ndarray, tools: list[dict], values: dict[str, float]) 
     return out
 
 
+# ----------------------------------------------------------------------------- testler
+
+def _tri_stretch(v0: np.ndarray, v1: np.ndarray, faces: np.ndarray) -> np.ndarray:
+    """Ucgen basina ortalama kenar uzama orani (yeni / eski)."""
+    def lens(v):
+        return np.stack([np.linalg.norm(v[faces[:, a]] - v[faces[:, b]], axis=1) for a, b in ((0, 1), (1, 2), (2, 0))], 1)
+    return (lens(v1) / np.maximum(lens(v0), 1e-12)).mean(1)
+
+
+def _tri_normals(v: np.ndarray, faces: np.ndarray) -> np.ndarray:
+    n = np.cross(v[faces[:, 1]] - v[faces[:, 0]], v[faces[:, 2]] - v[faces[:, 0]])
+    return n / np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-18)
+
+
+def _face_pairs(faces: np.ndarray) -> np.ndarray:
+    """Kenar paylasan ucgen ciftleri (P, 2)."""
+    e = np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]])
+    fid = np.tile(np.arange(len(faces)), 3)
+    key = np.sort(e, 1)
+    order = np.lexsort((key[:, 1], key[:, 0]))
+    k, fid = key[order], fid[order]
+    same = (k[1:] == k[:-1]).all(1)
+    return np.stack([fid[:-1][same], fid[1:][same]], 1)
+
+
+def run_tests(verts: np.ndarray, faces_g: np.ndarray, tj: dict, flame_faces: np.ndarray, cut: dict[str, float]) -> bool:
+    """ARCHITECTURE.md bolum 4 testleri. verts: GLB vertex'leri, faces_g: GLB ucgenleri.
+
+    cut: arac basina burun maskesi disinda sifirlanan en buyuk agirlik (> 0.02 ise orada basamak olusur).
+    Donus: hepsi gecti mi.
+    """
+    pairs = _face_pairs(flame_faces)            # komsuluk FLAME topolojisinde (UV dikisleri komsulugu bolmesin)
+    rv = tj["ref_vertex"]
+    n0 = _tri_normals(verts, faces_g)
+    all_ok = True
+    for t in tj["tools"]:
+        idx, w = np.asarray(t["idx"]), np.asarray(t["w"])
+        moving = np.zeros(len(verts), bool)
+        moving[idx] = True
+        touched = moving[faces_g].any(1)
+        for val in (t["min"], t["max"]):
+            out = apply_tools(verts, tj["tools"], {t["id"]: val})
+            full = idx[w >= 0.9999]
+            # 1) olcu dogrulugu
+            if t["op"] == "translate":
+                err = np.abs(np.linalg.norm(out[full] - verts[full], axis=1) / MM - abs(val)).max()
+                acc, tol, unit = err, 0.01, "mm"
+            elif t["op"] == "rotate":
+                p = np.asarray(t["pivot"])
+                a0 = np.degrees(np.arctan2(verts[full, 1] - p[1], verts[full, 2] - p[2]))
+                a1 = np.degrees(np.arctan2(out[full, 1] - p[1], out[full, 2] - p[2]))
+                acc, tol, unit = np.abs((a1 - a0) - val).max(), 0.1, "°"
+            else:
+                a, b = t["ref_pair"]
+                dw = (abs(out[rv[a], 0] - out[rv[b], 0]) - abs(verts[rv[a], 0] - verts[rv[b], 0])) / MM
+                acc, tol, unit = abs(dw - val), 0.01, "mm"
+                # referans noktalarinda agirlik tam 1 olmali (on yuz paneli de ayni sonucu bulsun)
+                wr = min(w[np.searchsorted(idx, rv[a])] if rv[a] in idx else 0.0,
+                         w[np.searchsorted(idx, rv[b])] if rv[b] in idx else 0.0)
+                if wr < 0.9999:
+                    acc, unit = max(acc, 1.0), f"mm (ref agirligi {wr:.3f} < 1)"
+            # 2) basamak: agirlik maske sinirinda sert kesilmemeli
+            edge_w = cut[t["id"]]
+            # 3) normal ters donmesi
+            n1 = _tri_normals(out, faces_g)
+            flips = int(((n0 * n1).sum(1) < 0)[touched].sum())
+            # 4) komsu ucgen uzama orani (FLAME ucgen sirasi GLB ile ayni)
+            s = _tri_stretch(verts, out, faces_g)
+            ratio = np.maximum(s[pairs[:, 0]], s[pairs[:, 1]]) / np.minimum(s[pairs[:, 0]], s[pairs[:, 1]])
+            ok = acc <= tol and edge_w < 0.02 and flips == 0 and ratio.max() < 1.5
+            all_ok &= ok
+            print(f"  {'OK ' if ok else 'HATA'} {t['id']:15s} {val:+6.1f}  olcu hatasi {acc:.4f} {unit}"
+                  f" | kesilen agirlik {edge_w:.3f} | ters normal {flips} | komsu orani {ratio.max():.2f}"
+                  f" | kenar uzamasi {s[touched].min():.2f}..{s[touched].max():.2f}")
+    return all_ok
+
+
 # ----------------------------------------------------------------------------- CLI
 
 def template_landmarks(v: np.ndarray, f: np.ndarray) -> dict[int, np.ndarray]:
@@ -237,12 +349,63 @@ def draw_refs(v: np.ndarray, f: np.ndarray, refs: dict[str, int]) -> None:
         imwrite(config.DEBUG / fname, img[y0:y0 + 500, x0:x0 + 500])
 
 
+def draw_tools(verts: np.ndarray, faces_g: np.ndarray, tj: dict) -> None:
+    """out/debug/tool_<id>.png: referans gorunumunden orijinal | min | max.
+
+    Agirlik turuncu tonla boyanir; min / max panellerinde orijinalin dis cizgisi kirmizi cizilir.
+    """
+    import cv2
+
+    from backend import render
+    from backend.imio import imwrite
+    size, crop = 900, 420
+    for t in tj["tools"]:
+        cam = render.camera(t["view"], size)
+        wv = np.zeros(len(verts))
+        wv[t["idx"]] = t["w"]
+        c = render.project(np.asarray([tj["refs"]["pronasale"]]), cam)[0]
+        x0 = int(np.clip(c[0] - crop / 2, 0, size - crop))
+        y0 = int(np.clip(c[1] - crop / 2, 0, size - crop))
+        panels, outline = [], None
+        for label, val in (("orijinal", 0.0), (f"min {t['min']}{t['unit']}", t["min"]), (f"max +{t['max']}{t['unit']}", t["max"])):
+            v1 = apply_tools(verts, tj["tools"], {t["id"]: val})
+            hit = render.raycast(v1, faces_g, cam)
+            ok = hit["face_id"] >= 0
+            w = np.zeros(ok.shape)
+            w[ok] = (wv[faces_g[hit["face_id"][ok]]] * hit["bary"][ok]).sum(1)
+            gray = np.array([0.82, 0.82, 0.82])
+            orange = np.array([0.15, 0.55, 1.0])                      # BGR
+            img = (gray + (orange - gray) * w[..., None]) * render.shade(hit)[..., None]
+            img[~ok] = 1.0
+            img = (img * 255).astype(np.uint8)
+            if outline is None:
+                outline = cv2.morphologyEx(ok.astype(np.uint8), cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8)) > 0
+            else:
+                img[outline] = (0, 0, 230)
+            img = np.ascontiguousarray(img[y0:y0 + crop, x0:x0 + crop])
+            cv2.putText(img, f"{t['id']}  {label}", (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 0), 1, cv2.LINE_AA)
+            panels.append(img)
+        imwrite(config.DEBUG / f"tool_{t['id']}.png", np.concatenate(panels, 1))
+
+
 def main() -> None:
     from backend.uv import load_template
     ap = argparse.ArgumentParser(description="Burun araclari")
     ap.add_argument("--refs", action="store_true", help="sablonda referanslari bul ve kaydet")
+    ap.add_argument("--test", action="store_true", help="sablon bas uzerinde arac testleri")
     args = ap.parse_args()
     v, f, masks = load_template()
+    if args.test:
+        from backend.export import load_uv, tools_json
+        uvd = load_uv()
+        refs = load_refs()
+        tj = tools_json(v, f, masks, refs, uvd)
+        cut = {k: c for k, (_, c) in tool_weights(v, f, masks, refs).items()}
+        ok = run_tests(v[uvd["flame_index"]], uvd["faces_uv"], tj, f, cut)
+        draw_tools(v[uvd["flame_index"]], uvd["faces_uv"], tj)
+        print(f"debug: {config.DEBUG / 'tool_<id>.png'}")
+        print("SONUC:", "tum testler gecti" if ok else "HATALI test var")
+        raise SystemExit(0 if ok else 1)
     if args.refs:
         refs = find_refs_template(v, masks, template_landmarks(v, f))
         NOSE_REFS_JSON.write_text(json.dumps(refs, indent=2), encoding="utf-8")
