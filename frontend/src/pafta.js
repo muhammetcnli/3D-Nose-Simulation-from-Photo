@@ -24,59 +24,61 @@ export function buildPafta(viewer, toolsJson, values, metricsBefore, metricsAfte
   c.width = W; c.height = H;
   const ctx = c.getContext("2d");
   ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, W, H);
-  const font = (w, px) => `${w} ${px}px system-ui, "Segoe UI", sans-serif`;
+  const font = (w, px) => `${w} ${px}px "Schibsted Grotesk Variable", system-ui, "Segoe UI", sans-serif`;
 
-  ctx.fillStyle = "#1d2733"; ctx.font = font(700, 46);
+  ctx.fillStyle = "#17212b"; ctx.font = font(700, 46);
   ctx.fillText("3D Burun Simülasyonu · Öncesi / Sonrası", M, 82);
-  ctx.fillStyle = "#5d6b7a"; ctx.font = font(400, 26);
+  ctx.fillStyle = "#66727e"; ctx.font = font(400, 26);
   ctx.fillText(`${new Date().toLocaleString("tr-TR")}  ·  Model: ${jobId || "—"}`, M, 124);
 
   // sütun başlıkları
-  ctx.font = font(600, 28); ctx.fillStyle = "#1d2733"; ctx.textAlign = "center";
+  ctx.font = font(600, 28); ctx.fillStyle = "#17212b"; ctx.textAlign = "center";
   VIEWS.forEach((v, i) => ctx.fillText(v.label, M + LABEL_W + TILE_W * i + TILE_W / 2, gridTop - 18));
   ctx.textAlign = "left";
 
   // satırlar: öncesi / sonrası
-  [["ÖNCESİ", "before", "#ffffff", "#1d2733"], ["SONRASI", "after", "#0f6e8c", "#ffffff"]].forEach(([label, key, bg, fg], r) => {
+  [["Öncesi", "before", "#ffffff", "#5e6975"], ["Sonrası", "after", "#3341c2", "#ffffff"]].forEach(([label, key, bg, fg], r) => {
     const y = gridTop + r * rowH;
     ctx.save();
     ctx.translate(M + 44, y + TILE_H / 2); ctx.rotate(-Math.PI / 2);
-    ctx.fillStyle = bg; ctx.strokeStyle = "#0f6e8c"; ctx.lineWidth = 2;
+    ctx.fillStyle = bg; ctx.strokeStyle = key === "before" ? "#c9d0d6" : "#3341c2"; ctx.lineWidth = 2;
     ctx.beginPath(); ctx.roundRect(-110, -28, 220, 56, 10); ctx.fill(); ctx.stroke();
     ctx.fillStyle = fg; ctx.font = font(800, 28); ctx.textAlign = "center"; ctx.textBaseline = "middle";
     ctx.fillText(label, 0, 2);
     ctx.restore();
     VIEWS.forEach((v, i) => {
       const x = M + LABEL_W + TILE_W * i;
+      ctx.fillStyle = "#eef1f3";                       // tuval saydam: döşemeye stüdyo zemini
+      ctx.beginPath(); ctx.roundRect(x + 4, y, TILE_W - 8, TILE_H, 14); ctx.fill();
       ctx.drawImage(tiles[v.id][key], x + 4, y, TILE_W - 8, TILE_H);
     });
   });
 
   // değişiklikler ve ölçümler
   const colW = (W - 2 * M - 60) / 2;
-  ctx.fillStyle = "#1d2733"; ctx.font = font(700, 30);
+  ctx.fillStyle = "#17212b"; ctx.font = font(700, 30);
   ctx.fillText("Uygulanan değişiklikler", M, bottomTop + 30);
   ctx.fillText("Klinik ölçümler (öncesi → sonrası)", M + colW + 60, bottomTop + 30);
   ctx.font = font(400, 26);
   const y0 = bottomTop + 80;
-  if (!applied.length) { ctx.fillStyle = "#5d6b7a"; ctx.fillText("Değişiklik yok.", M, y0); }
+  if (!applied.length) { ctx.fillStyle = "#66727e"; ctx.fillText("Değişiklik yok.", M, y0); }
   applied.forEach((t, k) => {
-    ctx.fillStyle = "#1d2733"; ctx.fillText(t.label, M, y0 + k * 42);
-    ctx.fillStyle = "#0f6e8c"; ctx.textAlign = "right";
+    ctx.fillStyle = "#17212b"; ctx.fillText(t.label, M, y0 + k * 42);
+    ctx.fillStyle = "#3341c2"; ctx.textAlign = "right";
     ctx.fillText(fmtValue(values[t.id], normUnit(t.unit)), M + colW, y0 + k * 42); ctx.textAlign = "left";
   });
   defs.forEach((d, k) => {
     const x = M + colW + 60, y = y0 + k * 42;
-    ctx.fillStyle = "#1d2733"; ctx.fillText(d.label, x, y);
+    ctx.fillStyle = "#17212b"; ctx.fillText(d.label, x, y);
     ctx.textAlign = "right";
-    ctx.fillStyle = "#5d6b7a";
+    ctx.fillStyle = "#66727e";
     ctx.fillText(`${fmtMetric(metricsBefore?.[d.id], d.unit)} → `, x + colW - 150, y);
-    ctx.fillStyle = "#0f6e8c";
+    ctx.fillStyle = "#3341c2";
     ctx.fillText(fmtMetric(metricsAfter[d.id], d.unit), x + colW, y);
     ctx.textAlign = "left";
   });
 
-  ctx.fillStyle = "#5d6b7a"; ctx.font = font(400, 22);
+  ctx.fillStyle = "#66727e"; ctx.font = font(400, 22);
   ctx.fillText("Bilgilendirme amaçlı simülasyondur; tıbbi tavsiye ya da cerrahi sonuç garantisi değildir. Ölçüm aralıkları kişiye göre değişir.",
     M, H - 40);
   return c;

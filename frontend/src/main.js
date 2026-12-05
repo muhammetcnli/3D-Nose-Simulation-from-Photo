@@ -1,3 +1,4 @@
+import "@fontsource-variable/schibsted-grotesk";
 import "./style.css";
 import { createJob, getJob, getModel } from "./api.js";
 import { Uploader } from "./upload.js";
@@ -152,6 +153,9 @@ async function openModel(jobId, job, t0) {
   if (!state.viewer) state.viewer = new Viewer($("viewport"));
   const viewer = state.viewer;
   const info = await viewer.load(glb, tools);
+  viewer.onTurntableStop = () => $("btn-turntable").setAttribute("aria-pressed", "false");
+  $("btn-turntable").setAttribute("aria-pressed", "false");
+  viewer.reveal();
 
   state.history = new History(Object.fromEntries(tools.tools.map((t) => [t.id, 0])));
   if (!state.proof) {
@@ -245,6 +249,15 @@ async function setMode(mode) {
   refreshButtons();
 }
 
+$("btn-turntable").addEventListener("click", () => {
+  if (!state.viewer) return;
+  const on = $("btn-turntable").getAttribute("aria-pressed") !== "true";
+  if (on && state.viewer.mode === "proof") setMode("single");
+  state.viewer.setTurntable(on);
+  $("btn-turntable").setAttribute("aria-pressed", String(on));
+});
+if (isTouchDevice()) $("vp-hint").textContent = "Parmakla döndürün, iki parmakla yakınlaştırın";
+
 // Işık: Fotoğraf (ışıksız, fotoğrafa en yakın) / Şekil (gölgeli, araçların etkisi net görünür)
 $("light-buttons").addEventListener("click", (e) => {
   const b = e.target.closest("button[data-light]");
@@ -287,7 +300,7 @@ function refreshButtons() {
   $("btn-reset").disabled = isZero(values);
   const single = $("label-single");
   const showSingle = state.viewer?.mode === "single" && !isZero(values);
-  single.textContent = "SONRASI";
+  single.textContent = "Sonrası";
   single.classList.toggle("hidden", !showSingle);
 }
 
