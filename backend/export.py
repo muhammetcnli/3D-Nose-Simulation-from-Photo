@@ -16,7 +16,8 @@ from PIL import Image
 
 from backend import config, tools
 
-VIEW_TR = {"front": "Ön", "right45": "Sağ 45°", "left45": "Sol 45°", "right90": "Sağ 90°", "left90": "Sol 90°"}
+VIEW_TR = {"front": "Ön", "right45": "Sağ 45°", "left45": "Sol 45°", "right90": "Sağ 90°", "left90": "Sol 90°",
+           "alt": "Alttan"}
 
 
 def load_uv() -> dict:
@@ -99,7 +100,8 @@ def run(fit_dir: Path, out_dir: Path | None = None) -> dict:
         report["texture"] = {"seen": round(info["seen"], 4),
                              "coverage": {k: round(c, 4) for k, c in info["coverage"].items()},
                              "agreement": {k: round(a, 3) for k, a in info["agreement"].items()},
-                             "view_factor": {k: round(f, 3) for k, f in info["view_factor"].items()}}
+                             "view_factor": {k: round(f, 3) for k, f in info["view_factor"].items()},
+                             "gain": info.get("gain", {})}
         if "ear_hair" in info:                              # kulak basina sac payi (> 0.5: sacla kapali, ten dolgusu yok)
             report["texture"]["ear_hair"] = info["ear_hair"]
         for k, f in info["view_factor"].items():

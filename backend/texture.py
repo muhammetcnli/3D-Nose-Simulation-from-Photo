@@ -1,12 +1,15 @@
-"""Kisinin kendi fotograflarindan UV doku (v1: agirlikli ortalama).
+"""Kisinin kendi fotograflarindan UV doku.
 
 Adimlar (texel basina):
   1. 3D konum ve normal (UV rasterinden, kisinin mesh'i uzerinde)
   2. her goruse izdusum ve bilineer ornekleme
   3. gorunurluk: kameradan texel'e isin, once baska yuzeye carpiyorsa o goruste gorunmez
-  4. agirlik = max(0, cos(normal, bakis))^3 x yuz maskesi (15 px asindirilmis + yumusatilmis)
-  5. agirlikli ortalama; gorulmeyen yerler ortalama tene yumusak gecer
-  6. UV adalari arasi bosluk push-pull ile doldurulur (bilineer filtrede dikis izi olmasin)
+  4. agirlik = max(0, cos(normal, bakis))^3 x maske: yuz derisi tam, sac / boyun derisi PERSON_W ile
+     (sinif haritasindan; kiyafet, arka plan ve yakaya yakin ten hic girmez). Goz, kas, goz kuresi ve dudakta
+     on disi gorusler FRONT_REGION_W ile kisilir. Kotu oturan gorusler (uyum) azaltilir ya da atilir.
+  5. renk esitleme: her gorus, ondan baslayarak onceki goruslerin ortak bolgesine kanal kazanciyla uydurulur
+  6. iki bantli birlestirme: alcak bant (vertex araligi) agirlikli ortalama, ince ayrinti en dik bakan gorusten
+  7. gorulmeyen yerler mesh uzerinde komsu renklerle dolar; UV bosluklari push-pull ile (dikis izi olmasin)
   Kulak, boyun ve kafanin yani herkes icin genel kuralla (GENERIC_*): fotograf rengi yerine yuz kenarinin ten
   rengi (kayan fit cift kulak / sac / yaka lekesi yapmasin). Yuz maskesi ve burun bundan etkilenmez.
 
@@ -43,6 +46,8 @@ PROFILE_NEAR, PROFILE_FAR, PROFILE_MIN = 0.015, 0.035, 0.1
 # oturanlar 0.00-0.68 (mesh saca / arka plana kaymis). Kamera 90 yerine ~60 dereceye donup yine deriye dusen
 # gorusler (FEI 31) bununla yakalanmaz; o fit'in isi.
 AGREE_LO, AGREE_HI = 0.70, 0.82
+# preprocess.SEG_* (seg_masks PNG degerleri)
+SEG_HAIR, SEG_BODY, SEG_FACE, SEG_CLOTHES = 1, 2, 3, 4
 # Yuz disi (kulak, boyun, kafanin yani) herkes icin genel kural. Bu bolgelerde fit 1-2 cm kayabilir: fotograftaki
 # kulak model kulagina ve yanindaki kafa derisine kayik boyanir (cift / hayalet kulak), sac ve yaka rengi bulasir.
 # Puanda onemli olan yuz ve burun; yuz maskesindeki texel'ler bu kuraldan hic etkilenmez.
@@ -56,7 +61,6 @@ GENERIC_FACE_RAMP = 0.010   # m: yuz maskesinden bu uzaklikta (disari) ten pikse
 GENERIC_SIDE = (0.055, 0.075)  # m: kulaga bu uzakliga kadar kafanin yani (ten -> ten rengi), sonrasi fotograf (alin, tepe)
 GENERIC_TONE_BAND = 0.06    # m: ten rengi kulaklara bu uzakliktaki yuz texel'lerinden (yanak, sakal / golge eleniyor)
 GENERIC_TONE_Q = (0.5, 0.9) # parlaklik yuzdelikleri: sakal / golge (koyu) ve parlama disarida
-SEG_HAIR, SEG_BODY, SEG_FACE = 1, 2, 3   # preprocess.SEG_* (seg_masks PNG degerleri)
 # Sacla kapali kulak: kulak texel'lerinin fotograflarda (gorunurluk agirlikli) sac gorunen payi bu degerin
 # ustundeyse o kulak ten rengine boyanmaz, fotograf rengini (sac) korur. Karar kulak basina: kisa sacli birinde
 # kulak ust kenarina kayan birkac sac pikseli (eski "kulakta sac teli" sorunu) karari degistirmez.
@@ -81,6 +85,29 @@ GENERIC_LIGHT = (0.0, 0.45, 1.0)     # kafa uzayi: +Y yukari, +Z ileri
 GENERIC_AMBIENT, GENERIC_WRAP = 0.45, 0.4
 GENERIC_AO_RAYS, GENERIC_AO_DIST, GENERIC_AO_STRENGTH = 48, 0.03, 0.6  # vertex basina isin, m, en fazla karartma
 GENERIC_SHADE_CLIP = (0.45, 1.12)
+# Yuz maskesi disinda kullanilan siniflar: sac, vucut derisi (boyun), yuz derisi. Kiyafet, arka plan ve aksesuar
+# dokuya hic girmez: yesil kapusonlu boyna bulasiyordu.
+SEG_USE = (SEG_HAIR, SEG_BODY, SEG_FACE)
+CLOTHES_GAP = 25      # px (1600 px'lik goruntude): kiyafete bu kadar yakin ten dokuya girmez
+# Iki bantli birlestirme. Fit 1-3 mm kaydiginda goruslerin ortalamasi kas / goz / biyik gibi ince ayrintiyi
+# cift ve bulanik yapiyordu (Eren on gorus: tek fotograf net 0.35, ortalama 0.15). Alcak bant (vertex araliginda
+# renk ve isik) tum goruslerin agirlikli ortalamasi -> dikis yok; yuksek bant (ucgenden kucuk ayrinti) agirligin
+# HI_POW kuvvetiyle, pratikte o noktaya en dik bakan gorusten -> net.
+HI_POW = 4.0
+# Gorusler arasi renk esitleme: her gorus, onceden islenmis goruslerin (on ile baslar) ortak yuz bolgesine gore
+# kanal basina tek bir kazancla olceklenir (farkli isik / pozlama: 90 derece fotograflar baska yerde cekilmis olabilir).
+# Ortak bolge yalniz iki tarafin da makul aciyla gordugu yerler (OVERLAP_MIN): on gorus yanagi yandan (golgede),
+# 90 derece tam karsidan (isikta) gorur; gevsek esikle kazanc golgeye gore ayarlanip profili karartiyordu (FEI 1: 0.67).
+# Kazanc yarim uygulanir (log uzayinda GAIN_STRENGTH): tahmin gurultulu ve 90 derece fotograf kendi isiginda
+# karsilastirilir; tam esitleme Salih sol profilini fotografindan belirgin koyu yapiyordu (fark 25 -> 32).
+GAIN_STRENGTH = 0.5
+GAIN_MIN, GAIN_MAX = 0.8, 1.25
+# Goz, kas, goz kuresi ve dudak bolgesinde on disi goruslerin agirlik carpani: on gorus bu bolgeleri en iyi gorur,
+# 1-2 mm kayan yan gorus kas / goz kapagini cift yapar; kisi her fotografta kameraya baktigi icin iris her goruste
+# goz kuresinin baska yerindedir (karisinca irisde soluk 'hayalet'). On gormuyorsa yan gorus yine tek kaynaktir.
+FRONT_REGION_W = 0.1
+FRONT_REGIONS = ("eye_region", "left_eyeball", "right_eyeball", "lips")
+VIEW_ORDER = ("front", "right45", "left45", "right90", "left90", "alt")
 
 
 # ----------------------------------------------------------------------------- yardimcilar
@@ -101,15 +128,21 @@ def load_fit(fit_path: Path) -> dict:
     fit["masks"] = [imread(resolve(p), cv2.IMREAD_GRAYSCALE) for p in fit["face_masks"]]
     if "person_masks" in fit:
         fit["person"] = [imread(resolve(p), cv2.IMREAD_GRAYSCALE) for p in fit["person_masks"]]
-    if "seg_masks" in fit and all(str(p) for p in fit["seg_masks"]):
-        fit["seg"] = [imread(resolve(p), cv2.IMREAD_GRAYSCALE) for p in fit["seg_masks"]]
+    if "seg_masks" in fit:                                   # sinif haritasi (preprocess.SEG_*), yoksa None
+        fit["seg"] = [imread(resolve(p), cv2.IMREAD_GRAYSCALE) if str(p) and resolve(p).is_file() else None
+                      for p in fit["seg_masks"]]
     return fit
 
 
-def flame_mask(name: str) -> np.ndarray:
+@functools.lru_cache(maxsize=1)
+def _flame_masks() -> dict:
     import pickle
     with open(config.FLAME_MASKS, "rb") as fh:
-        return np.asarray(pickle.load(fh, encoding="latin1")[name], np.int64)
+        return {k: np.asarray(v, np.int64) for k, v in pickle.load(fh, encoding="latin1").items()}
+
+
+def flame_mask(name: str) -> np.ndarray:
+    return _flame_masks()[name].copy()
 
 
 def nose_vertices() -> np.ndarray:
@@ -130,6 +163,17 @@ def soft_mask(mask: np.ndarray) -> np.ndarray:
     m = cv2.erode(m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * MASK_ERODE + 1,) * 2))
     k = 2 * MASK_BLUR + 1
     return cv2.GaussianBlur(m.astype(np.float32), (k, k), MASK_BLUR / 2.0)
+
+
+def seg_use_mask(seg: np.ndarray) -> np.ndarray:
+    """Sinif haritasi -> dokuda kullanilacak sac + ten maskesi (0/255). Kiyafete CLOTHES_GAP px'ten yakin ten atilir:
+    yaka kenarinda segmentasyon birkac px tasar ve kumasin rengi boyna yansir (alttan fotografta yesil V cizgisi)."""
+    ok = np.isin(seg, SEG_USE)
+    clothes = (seg == SEG_CLOTHES).astype(np.uint8)
+    if clothes.any():
+        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * CLOTHES_GAP + 1,) * 2)
+        ok &= cv2.dilate(clothes, k) == 0
+    return ok.astype(np.uint8) * 255
 
 
 def push_pull(img: np.ndarray, known: np.ndarray) -> np.ndarray:
@@ -307,6 +351,79 @@ def hair_detail(tex: np.ndarray, rr: np.ndarray, cc: np.ndarray, tri: np.ndarray
     return out
 
 
+OVERLAP_MIN = 0.2     # renk esitlemede iki gorusun de bu ortalama agirliktan (~cos^3, < 54 derece) fazla gordugu vertex'ler
+
+
+def _wmedian(x: np.ndarray, w: np.ndarray) -> float:
+    o = np.argsort(x)
+    cw = np.cumsum(w[o])
+    return float(x[o][min(np.searchsorted(cw, 0.5 * cw[-1]), len(x) - 1)])
+
+
+def vertex_colors(n_verts: int, tri: np.ndarray, b: np.ndarray, w: np.ndarray,
+                  col: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Texel renklerinin (agirlik w) barycentric agirlikli ortalamasi vertex'lere. Donus: renk (n,3), toplam agirlik (n,)."""
+    wv = np.zeros(n_verts)
+    cv = np.zeros((n_verts, 3))
+    for k in range(3):
+        wk = b[:, k] * w
+        wv += np.bincount(tri[:, k], weights=wk, minlength=n_verts)
+        for c in range(3):
+            cv[:, c] += np.bincount(tri[:, k], weights=wk * col[:, c], minlength=n_verts)
+    known = wv > 1e-12
+    cv[known] /= wv[known, None]
+    return cv, wv
+
+
+def blend_two_band(n_verts: int, tri: np.ndarray, b: np.ndarray, face_v: np.ndarray, used: list,
+                   acc: np.ndarray, wsum: np.ndarray) -> dict[str, list[float]]:
+    """Gorusleri iki bantta birlestirir; acc / wsum = sonuc rengi olacak sekilde acc ve wsum'u doldurur.
+
+    used: [(ad, sel, agirlik, renk)] on gorus basta. Her gorus icin:
+      alcak bant = gorusun vertex renkleri (vertex_colors) texel'e barycentric ile geri; yuksek = renk - alcak
+      kazanc    = onceki goruslerin ortak yuz vertex'lerinde log oranin agirlikli medyani (kanal basina)
+    Alcak bant agirlikla, yuksek bant (agirlik / texel'deki en buyuk agirlik)^HI_POW ile ortalanir.
+    Donus: gorus -> kanal kazanclari.
+    """
+    cnt = np.zeros(n_verts)                                  # vertex basina toplam texel payi (ortalama agirlik icin)
+    for k in range(3):
+        cnt += np.bincount(tri[:, k], weights=b[:, k], minlength=n_verts)
+    cnt = np.maximum(cnt, 1e-12)
+    used = [(name, np.flatnonzero(sel), ws, col) for name, sel, ws, col in used]
+    wmax = np.zeros(len(wsum))
+    for _, ix, ws, _ in used:
+        wmax[ix] = np.maximum(wmax[ix], ws)
+    hacc = np.zeros_like(acc)
+    hsum = np.zeros_like(wsum)
+    ref_c, ref_w = np.zeros((n_verts, 3)), np.zeros(n_verts)
+    gains = {}
+    for name, ix, ws, col in used:
+        ts, bs = tri[ix], b[ix]
+        V, wv = vertex_colors(n_verts, ts, bs, ws, col)
+        vw = wv / cnt
+        g = np.ones(3)
+        ov = face_v & (vw > OVERLAP_MIN) & (ref_w > OVERLAP_MIN)
+        if ov.sum() >= 30:
+            lr = np.log(np.maximum(ref_c[ov] / ref_w[ov, None], 1.0)) - np.log(np.maximum(V[ov], 1.0))
+            wt = np.minimum(vw[ov], ref_w[ov])
+            g = np.clip(np.exp(GAIN_STRENGTH * np.array([_wmedian(lr[:, c], wt) for c in range(3)])),
+                        GAIN_MIN, GAIN_MAX)
+        gains[name] = [round(float(x), 3) for x in g]
+        ref_c += (vw[:, None] * g) * V
+        ref_w += vw
+        bb = bs * (wv[ts] > 1e-12)                           # rengi olan vertex'lerle yeniden normalize
+        bb /= np.maximum(bb[:, 0] + bb[:, 1] + bb[:, 2], 1e-12)[:, None]
+        low = V[ts[:, 0]] * bb[:, :1] + V[ts[:, 1]] * bb[:, 1:2] + V[ts[:, 2]] * bb[:, 2:]
+        s = (ws / np.maximum(wmax[ix], 1e-12)) ** HI_POW
+        acc[ix] += (ws[:, None] * g) * low
+        wsum[ix] += ws
+        hacc[ix] += (s[:, None] * g) * (col - low)
+        hsum[ix] += s
+    ok = hsum > 0
+    acc[ok] += wsum[ok, None] * hacc[ok] / hsum[ok, None]
+    return gains
+
+
 def bake_views(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict], debug: bool = True,
                nose_idx: np.ndarray | None = None) -> tuple[np.ndarray, dict]:
     """Doku uret. verts (5023,3) kisinin mesh'i, faces FLAME ucgenleri (UV ucgen sirasi ile ayni).
@@ -338,7 +455,7 @@ def bake_views(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict
         profile_w = 1.0 - (1.0 - PROFILE_MIN) * tt * tt * (3 - 2 * tt)
     # Kisi maskesi kiyafeti de kapsar: boyun bolgesinde kullanilmaz (tisort rengi boyna bulasmasin)
     person_ok = np.ones(len(P), bool)
-    if any(v.get("person") is not None for v in views):
+    if any(v.get("person") is not None and v.get("seg") is None for v in views):
         neck = np.zeros(len(verts), bool)
         neck[flame_mask("neck")] = True
         person_ok = ~neck[tri].any(1)
@@ -346,7 +463,7 @@ def bake_views(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict
     face = np.zeros(len(verts), bool)
     face[flame_mask("face")] = True
     face_t = face[tri].all(1)
-    generic = len(verts) == 5023 and all(v.get("seg") is not None for v in views)   # FLAME mesh + seg haritalari
+    generic =len(verts) == 5023 and all(v.get("seg") is not None for v in views)   # FLAME mesh + seg haritalari
     if generic:
         sm = lambda x: (lambda c: c * c * (3 - 2 * c))(np.clip(x, 0.0, 1.0))
         ear_t = {}                                                       # texel kulak icinde mi (kulak basina)
@@ -363,6 +480,10 @@ def bake_views(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict
         ring_t = sm((GENERIC_EAR_SKIN[1] - (d_ear[tri] * b).sum(1)) / (GENERIC_EAR_SKIN[1] - GENERIC_EAR_SKIN[0]))
         band_t = face_t & ((d_ear[tri] * b).sum(1) < GENERIC_TONE_BAND)
         tone_w = np.zeros(len(P))
+    freg = np.zeros(len(verts))                              # goz / kas / dudak: on gorus bolgesi (0..1, yumusak)
+    for name in FRONT_REGIONS:
+        freg[flame_mask(name)] = 1.0
+    front_reg = (freg[tri] * b).sum(1)
     t1 = time.perf_counter()
 
     acc = np.zeros((len(P), 3))
@@ -390,7 +511,10 @@ def bake_views(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict
         vis = np.zeros(len(P), bool)
         vis[idx] = np.abs(hit - dist[idx]) < VIS_TOL
         m = render.sample_bilinear(soft_mask(v["mask"]), u, y)
-        if v.get("person") is not None:                          # sac / kulak dusuk agirlikla (boyun haric)
+        if v.get("seg") is not None:                             # sac + ten (boyun dahil); kiyafet / arka plan asla
+            mp = render.sample_bilinear(soft_mask(seg_use_mask(v["seg"])), u, y)
+            m = np.maximum(m, PERSON_W * mp)
+        elif v.get("person") is not None:                        # sinif haritasi yoksa: kisi maskesi, boyun haric
             mp = render.sample_bilinear(soft_mask(v["person"]), u, y)
             # sert kapi: bulanik kuyruk siluet kenarinda arka plan rengi tasimasin (sisirilen sac kabugu siluete degir)
             mp *= render.sample_bilinear(cv2.erode((v["person"] > 127).astype(np.uint8),
@@ -423,20 +547,25 @@ def bake_views(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict
             wm = np.zeros((S, S), np.float32)
             wm[rr, cc] = w
             info["weights"][v["name"]] = wm
+    used = []
     for name, sel, ws, col, tsel in per_view:
         a = info["agreement"][name]
         k = 1.0 if name == "front" else float(np.clip((a - AGREE_LO) / (AGREE_HI - AGREE_LO), 0.0, 1.0))
         k = k * k * (3 - 2 * k)                                  # smoothstep
         info["view_factor"][name] = k
-        if k > 0:
-            if tsel is None:
-                acc[sel] += (k * ws)[:, None] * col
-            else:
-                acc[sel] += (k * ws * (1.0 - tsel))[:, None] * col
-                tone_w[sel] += k * ws * tsel
-            wsum[sel] += k * ws
         info["coverage"][name] = float(sel.mean()) if k > 0 else 0.0
+        if k > 0:
+            ws = k * ws
+            if name != "front":
+                ws = ws * (1.0 - (1.0 - FRONT_REGION_W) * front_reg[sel])
+            if tsel is not None:                                 # ten dolgusuna giden pay fotograf karisimina girmez
+                tone_w[sel] += ws * tsel
+                ws = ws * (1.0 - tsel)
+            used.append((name, sel, ws, col))
+    used.sort(key=lambda x: VIEW_ORDER.index(x[0]) if x[0] in VIEW_ORDER else len(VIEW_ORDER))
+    info["gain"] = blend_two_band(len(verts), tri, b, face, used, acc, wsum)
     if generic:                                                 # kulak / boyun bolgesi; sacla kapali kulak haric
+        wsum += tone_w                                          # (ince ayrinti yalniz fotograf payiyla tasindi)
         info["ear_hair"], skip = {}, []
         for k, et in ear_t.items():
             s_ = hsum[et].sum()

@@ -53,15 +53,24 @@ def main() -> int:
     from backend.preprocess import get_preprocessor
     pre = get_preprocessor()
     landmarker, mp = pre.landmarker, pre._mp
-    ids = sorted({p.name.split("-")[0] for p in src.glob("*-*.jpg")}, key=int)
+    # alt klasorler de taranir (Kaggle kopyalari part1..4'u ic ice klasorlerde verebiliyor)
+    files = {p.stem.lower(): p for p in src.rglob("*.jpg") if p.stem.count("-") == 1 and p.stem.split("-")[0].isdigit()}
+    ids = sorted({s.split("-")[0] for s in files}, key=int)
+    if not ids:
+        print(f"{src} altinda <id>-<poz>.jpg (ornek 1-01.jpg) bulunamadi: FEI 'original images' (14 poz) gerekli.")
+        return 1
     summary = {}
     for sid in ids:
-        yaws = {k: measure_yaw(landmarker, mp, src / f"{sid}-{k:02d}.jpg") for k in range(1, 12)}
+        if any(f"{sid}-{k:02d}" not in files for k in (1, 3, 8, 10, 11)):
+            print(f"{sid:>4s}: eksik poz, atlandi", flush=True)
+            continue
+        yaws = {k: measure_yaw(landmarker, mp, files[f"{sid}-{k:02d}"]) if f"{sid}-{k:02d}" in files else None
+                for k in range(1, 12)}
         pick = select(yaws)
         out = dst / sid
         out.mkdir(parents=True, exist_ok=True)
         for name, k in pick.items():
-            shutil.copyfile(src / f"{sid}-{k:02d}.jpg", out / f"{name}.jpg")
+            shutil.copyfile(files[f"{sid}-{k:02d}"], out / f"{name}.jpg")
         summary[sid] = {"yaw": {k: (None if y is None else round(y, 1)) for k, y in yaws.items()},
                         "pick": pick}
         sel = "  ".join(f"{n} {k:02d}({'-' if yaws.get(k) is None else f'{yaws[k]:+.0f}'})" for n, k in pick.items())
