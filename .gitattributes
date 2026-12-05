@@ -13,3 +13,6 @@
 *.jpg     binary
 *.jpeg    binary
 *.mp4     binary
+
+# Windows komut dosyalari CRLF olmali
+*.bat     text eol=crlf
