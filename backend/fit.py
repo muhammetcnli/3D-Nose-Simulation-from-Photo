@@ -44,6 +44,13 @@ PROFILE_WEIGHTS = {"pronasale": 1.0, "subnasale": 1.0, "nasion": 0.7, "labrale_s
 PROFILE_POINT_SCALE = 3.0   # bir profil noktası kaç landmark değerinde (5 nokta, 105'e karşı)
 PROFILE_TILT_SIGMA_DEG = 8.0  # ±90° kamerası: ön kameraya göre dikey eksen dışındaki dönüş ~ N(0, 8°)
 PROFILE_YAW_SIGMA_DEG = 10.0  # ve dikey eksen etrafındaki dönüş ~ N(±90°, 10°): orta hat noktaları yaw'ı
+PROFILE_OUT_SIGMA_DEG = 3.0   # None değilse yukarıdaki iki önsel yerine: ±90° kamerasının nominalden (ön kamera ·
+                              # Ry(∓90°)) sapması kamera ekseninde ayrıştırılır. Görüntü düzlemindeki dönüş (baş
+                              # kaldırma) profil noktalarınca belirlenir, ~N(0, PROFILE_TILT_SIGMA_DEG). Görüntü dışı
+                              # iki dönüş (sağa-sola, yukarı-aşağı) orta hattaki noktaları kaydırmaz, profili yalnız
+                              # yatayda / dikeyde basar: serbest kalınca burnun boy / çıkıntı oranını burun şekli yerine
+                              # kamerayı yatırarak tutturuyordu (Salih −25°: profil %10 basık, 3B burun ~5 mm uzun,
+                              # kulak saçta; Muhammet ±12°). Bunlar ~N(0, 3°): burun profile uymak zorunda kalır.
                               # neredeyse hiç belirlemez; serbest kalınca burun çıkıntısı farkını emiyordu
 INTERCANTHAL_RANGE_MM = (28.0, 38.0)
 # Yüz ovali (yanak + çene hattı): MediaPipe'ın oval noktaları FLAME gömmesinde yok. Bunlar FLAME yüz maskesinin
@@ -75,7 +82,9 @@ EAR_AGREE_MM = 10.0         # iki yan bundan fazla ayrışırsa (kafa derinliği
 EAR_TAU_PX = 2.0            # modelin en arka noktası: yumuşak maksimum sıcaklığı
 HEAD_DEPTH_RAMP_Z = (0.0, -0.035)     # m, şablon z: önünde kaydırma yok (landmark'lar z ≥ 0.018), arkasında tam (kulak önü)
 HEAD_DEPTH_RAMP_Y = (-0.075, -0.04)   # m, şablon y: altında yok (çene açısı hizası), üstünde tam (kulak memesi -0.037)
-HEAD_DEPTH_RAMP_FACE = 0.010          # m: yüz maskesinden bu uzaklıkta tam (kulak vertex'lerinin %90'ı 11 mm'den uzak)
+HEAD_DEPTH_RAMP_FACE = 0.015          # m: yüz maskesinden bu uzaklıkta tam, arası doğrusal (kulağın %90'ı ≥ 0.77 ağırlık;
+                                      # smoothstep 10 mm'de 19 mm kaydırma kenarı ×3.7 geriyordu, bu ×2.3)
+HEAD_DEPTH_MAX_STRETCH = 2.5          # kaydırmadan sonra en uzun / en kısa kenar oranı bunu geçerse kaydırma küçültülür
 
 def _rodrigues(r):
     """axis-angle (..., 3) → dönüş matrisi (..., 3, 3), torch, türevlenebilir."""
@@ -209,9 +218,33 @@ def _head_back_weights() -> np.ndarray:
         d = cKDTree(v[fl.masks["face"]]).query(v)[0]                    # yüz maskesine uzaklık (m)
         sm = lambda x: (lambda c: c * c * (3 - 2 * c))(np.clip(x, 0.0, 1.0))
         (z0, z1), (y0, y1) = HEAD_DEPTH_RAMP_Z, HEAD_DEPTH_RAMP_Y
-        _HEAD_BACK_W = (sm(d / HEAD_DEPTH_RAMP_FACE) * sm((z0 - v[:, 2]) / (z0 - z1))
+        _HEAD_BACK_W = (np.clip(d / HEAD_DEPTH_RAMP_FACE, 0.0, 1.0) * sm((z0 - v[:, 2]) / (z0 - z1))
                         * sm((v[:, 1] - y0) / (y1 - y0)))
     return _HEAD_BACK_W
+
+
+def _cap_head_shift(V: np.ndarray, w: np.ndarray, shift_mm: float) -> float:
+    """Kaydırmayı (mm) kenar gerilmesi HEAD_DEPTH_MAX_STRETCH'i geçmeyecek kadar küçült (aynı yön, ikiye bölme)."""
+    f = get_flame().faces
+    E = np.unique(np.sort(np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]]), 1), axis=0)
+    E = E[w[E[:, 0]] != w[E[:, 1]]]                                     # yalnız ağırlığı değişen kenarlar gerilir
+    e = V[E[:, 1]] - V[E[:, 0]]
+    L = np.linalg.norm(e, axis=1)
+    dz = -(w[E[:, 1]] - w[E[:, 0]]) / 1000.0                            # mm başına z değişimi
+
+    def worst(s):
+        e2 = e.copy()
+        e2[:, 2] += s * dz
+        r = np.linalg.norm(e2, axis=1) / np.maximum(L, 1e-12)
+        return max(r.max(), (1.0 / np.maximum(r, 1e-12)).max())
+
+    if len(E) == 0 or worst(shift_mm) <= HEAD_DEPTH_MAX_STRETCH:
+        return shift_mm
+    lo, hi = 0.0, 1.0
+    for _ in range(20):
+        mid = (lo + hi) / 2
+        lo, hi = (mid, hi) if worst(shift_mm * mid) <= HEAD_DEPTH_MAX_STRETCH else (lo, mid)
+    return shift_mm * lo
 
 
 def _ear_back_verts() -> dict[str, np.ndarray]:
@@ -281,6 +314,7 @@ class FitResult:
     ear: dict = field(default_factory=dict)   # ±90°: {ad: {photo_px, d0_mm, d_mm, used}} kulak arka kenarı farkı
                                               # (fotoğraf − model, + : fotoğraftaki kulak daha geride), önce / sonra
     head_depth_mm: float = 0.0                # kulak ve kafanın arkasının geriye kaydırılma miktarı (_head_back_weights)
+    head_depth_req_mm: float = 0.0            # kulak farkının istediği; gerilme sınırı (HEAD_DEPTH_MAX_STRETCH) küçültmüş olabilir
 
 
 def fit(views: dict, steps_rigid: int = STEPS_RIGID, steps_shape: int = STEPS_SHAPE,
@@ -404,6 +438,9 @@ def fit(views: dict, steps_rigid: int = STEPS_RIGID, steps_shape: int = STEPS_SH
     tilt_w = 1.0 / np.deg2rad(PROFILE_TILT_SIGMA_DEG) ** 2
     yaw_w = 1.0 / np.deg2rad(PROFILE_YAW_SIGMA_DEG) ** 2
     yaw_nom = {n: np.deg2rad(-90.0 if n == "right90" else 90.0) for n in prof_views}
+    out_w = None if PROFILE_OUT_SIGMA_DEG is None else 1.0 / np.sin(np.deg2rad(PROFILE_OUT_SIGMA_DEG)) ** 2
+    in_w = 1.0 / np.sin(np.deg2rad(PROFILE_TILT_SIGMA_DEG)) ** 2
+    Ry_nom = {n: T(_rot_y(90.0 if n == "right90" else -90.0).T) for n in prof_views}   # 3. adımdaki başlangıçla aynı
 
     def loss_fn(use_prof: bool, shape: bool):
         vs = verts_sub()
@@ -433,7 +470,13 @@ def fit(views: dict, steps_rigid: int = STEPS_RIGID, steps_shape: int = STEPS_SH
             if prof_views:
                 Rf = _rodrigues(dr["front"]) @ Rb["front"]
                 for n in prof_views:
-                    M = Rf.T @ (_rodrigues(dr[n]) @ Rb[n])     # ön kameraya göre bağıl dönüş (model ekseninde)
+                    R = _rodrigues(dr[n]) @ Rb[n]
+                    if out_w is not None:
+                        D = R @ (Rf @ Ry_nom[n]).T             # nominalden sapma, kamera ekseninde
+                        w = torch.stack([D[2, 1] - D[1, 2], D[0, 2] - D[2, 0], D[1, 0] - D[0, 1]]) / 2   # sin(açı)·eksen
+                        total = total + 0.5 * (out_w * (w[0] ** 2 + w[1] ** 2) + in_w * w[2] ** 2)
+                        continue
+                    M = Rf.T @ R                               # ön kameraya göre bağıl dönüş (model ekseninde)
                     total = total + 0.5 * tilt_w * ((M[:, 1] - ey) ** 2).sum()
                     total = total + 0.5 * yaw_w * (torch.atan2(M[0, 2], M[2, 2]) - yaw_nom[n]) ** 2
         total = total + 0.5 * LAMBDA_FOCAL * (log_f ** 2).sum()
@@ -517,7 +560,7 @@ def fit(views: dict, steps_rigid: int = STEPS_RIGID, steps_shape: int = STEPS_SH
         return float((bk * xo - m) * z / (f0[n] * torch.exp(log_f)) * 1000.0)
 
     w_back = _head_back_weights()
-    shift = 0.0
+    shift = shift_req = 0.0
     with torch.no_grad():
         vs = verts_sub()
         gaps = []
@@ -542,7 +585,9 @@ def fit(views: dict, steps_rigid: int = STEPS_RIGID, steps_shape: int = STEPS_SH
                 i.update(used=False, note="iki yan tutarsız (profil kamera duruşu şüpheli)")
             gaps = []
         if gaps:
-            shift = float(np.mean(gaps))
+            shift_req = float(np.mean(gaps))
+            Vf = fl.forward(beta.cpu().numpy(), psi.cpu().numpy()).astype(np.float64)
+            shift = _cap_head_shift(Vf, w_back, shift_req)
             v0 -= T(w_back[need, None] * np.array([0.0, 0.0, shift / 1000.0]))   # verts_sub() artık kaydırılmış
 
     # ---- sonuç
@@ -577,7 +622,7 @@ def fit(views: dict, steps_rigid: int = STEPS_RIGID, steps_shape: int = STEPS_SH
     return FitResult(vertices=verts, beta=b, psi=p, view_names=list(names), K=np.array(Ks), R=np.array(Rs),
                      t=np.array(ts), reproj_px=np.array(err, dtype=np.float32), intercanthal_mm=ic,
                      timings=timings, warnings=warnings, oval_px=np.array(oerr, dtype=np.float32), ear=ear_info,
-                     head_depth_mm=shift)
+                     head_depth_mm=shift, head_depth_req_mm=shift_req)
 
 
 def _vertex_normals(v: np.ndarray, f: np.ndarray) -> np.ndarray:
@@ -703,7 +748,7 @@ def main(argv=None) -> int:
                 "" if e["used"] else f" (kullanılmadı: {e.get('note', '')})")
             print(f"   {n:8s} hata {res.reproj_px[k]:5.2f} px{ov}")
         if res.ear:
-            print(f"   kafa derinliği {res.head_depth_mm:+.1f} mm (kafanın arkası geriye)")
+            print(f"   kafa derinliği {res.head_depth_mm:+.1f} mm (kafanın arkası geriye; istenen {res.head_depth_req_mm:+.1f})")
             imwrite(REPO_ROOT / "out" / "debug" / f"fit_{d.name}_{n}.jpg", debug_overlay(pr.views[n], res, k))
         for w in pr.warnings + res.warnings:
             print("   uyarı:", w)
