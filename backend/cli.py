@@ -2,6 +2,9 @@
 
     python -m backend.cli mock                      # out/mock/fit.npz (ortalama baş + sahte kameralar)
     python -m backend.cli data/test-biz/<kisi>      # uçtan uca → out/<kisi>/model.glb, tools.json, report.json
+    python -m backend.cli data/test-biz/<kisi> --no-video   # klasörde video.* olsa da yalnız fotoğraflar
+
+Klasördeki video.mp4 / .mov / .m4v / .webm sitedeki gibi kendiliğinden kullanılır (F13, bkz. video.py).
 """
 from __future__ import annotations
 
@@ -92,9 +95,12 @@ def make_mock(person_dir: Path, out_dir: Path) -> Path:
 
 
 def main(argv=None) -> int:
+    if hasattr(sys.stdout, "reconfigure"):     # Windows konsolunda Türkçe karakterler (--help dahil)
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(prog="python -m backend.cli")
     ap.add_argument("target", help="'mock' ya da bir kişi klasörü (data/test-biz/<kisi>)")
     ap.add_argument("--out", default=None, help="çıktı klasörü (varsayılan out/<kisi>)")
+    ap.add_argument("--no-video", action="store_true", help="klasördeki videoyu kullanma")
     a = ap.parse_args(argv)
 
     if a.target == "mock":
@@ -109,21 +115,29 @@ def main(argv=None) -> int:
         return 2
     from backend import pipeline
     from backend.preprocess import find_views
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    from backend.video import find_video
     out_dir = Path(a.out) if a.out else REPO_ROOT / "out" / person.name
 
     def cb(step, progress, warning=None):
         print(f"[{progress * 100:3.0f}%] {step}" + (f"  uyarı: {warning}" if warning else ""), flush=True)
 
+    images = {k: str(v) for k, v in find_views(person).items()}
+    vid = None if a.no_video else find_video(person)
+    if vid:
+        images["video"] = str(vid)
+        print("video:", vid.name, flush=True)
     try:
-        res = pipeline.run(str(out_dir), {k: str(v) for k, v in find_views(person).items()}, cb)
+        res = pipeline.run(str(out_dir), images, cb)
     except pipeline.PipelineError as e:
         print("durdu:", e.user_message, file=sys.stderr)
         return 1
     rep = json.loads((out_dir / "report.json").read_text(encoding="utf-8"))
     print("süreler:", ", ".join(f"{k} {v:.2f}" for k, v in res["timings"].items()), "sn")
     print("hata (px):", rep["reproj_px"], f"| iç göz köşeleri {rep['intercanthal_mm']} mm")
+    if rep.get("video"):
+        v = rep["video"]
+        sel = [s.get("label") or s.get("name") for s in v.get("selected", [])]
+        print("videodan kare:", ", ".join(sel) if sel else v.get("error", "yok"))
     for f in rep["fallbacks"]:
         print("yedek:", f["step"], "→", f["used"], "|", f.get("error", ""))
     print("yazıldı:", out_dir / "model.glb", out_dir / "tools.json", out_dir / "report.json")

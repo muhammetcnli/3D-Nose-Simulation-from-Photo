@@ -26,14 +26,16 @@ Marmara Bölgesi Yapay Zekâ Hackathonu (Pro Sicht), 5–6 Aralık 2026. Ekip: E
 | F17 | 6 görünümün öncesi ve sonrası tek sayfada (PNG ya da PDF) | ✓ |
 | F18 | Yüklemeden düzenlenebilir modele geçen sürenin ekranda gösterilmesi | ✓ |
 | F19 | Telefona uyumlu arayüz; telefondan QR ile yükleme | ✓ |
-| F13 | Video kullanımı | <!-- TODO (Muhammet) --> |
+| F13 | Video kullanımı (isteğe bağlı): baş sağdan sola dönerken çekilmiş 5–10 sn'lik videodan iki yanda ~22° ve ~60°'lik birer net kare seçilir (fotoğrafların arasında kalan açılar) ve oturtmaya yarım ağırlıklı ek görüş olarak girer. Doku yalnız fotoğraflardan gelir. Fit'e girmeyen ek fotoğraflarda burun landmark hatası 13,0 → 11,2 px (3 kişi), süre +4–5 sn. Video açılamaz ya da uygun kare yoksa iş yalnız fotoğraflarla sürer | ✓ |
 | F14 | 6 ek burun aracı: burun kökü yüksekliği (±3 mm), burun uzunluğu (±5 mm, nasion–uç ekseni boyunca), delikler arası köprü görünürlüğü (±3 mm), kanat açıklığı (±2 mm), eğrilik düzeltme (%0–100, sırtı kişinin kendi orta hattına çeker), uç üstü çukurluğu (±2 mm). Hepsi ölçek doğrulamasında ✓ | ✓ |
 
 Ek özellikler:
 - **Kanıt modu:** Model, oturtma sırasında bulunan kamerayla orijinal fotoğrafın üstüne bindirilir. Kişiye özgülük gözle doğrulanabilir.
 - **Canlı klinik ölçüm paneli:** Ölçümler her değişiklikte güncellenir; değerler tipik aralığa göre renklendirilir.
 - **Ölçek doğrulaması:** Her araç uç değerinde uygulanır ve modeldeki gerçek hareket ölçülür (kaydırıcıda 2 mm görünüyorsa modelde de 2 mm).
-- **Hazır şablonlar** ve **ışık modları:** "Fotoğraf" modu ışıksızdır ve fotoğrafa en yakın görünümü verir. "Şekil" modu gölgelidir ve araçların etkisini belirginleştirir.
+- **Sonrası fotoğrafta:** Kanıt modunda araç değerleri kişinin kendi fotoğrafına uygulanır ve perdeyle öncesiyle karşılaştırılır. Modeldeki yer değiştirme oturtma kamerasıyla fotoğrafa izdüşürülür ve görüntü bükülür (`backend/photo_warp.py`, istek başına 10–90 ms). Ayrı bir araç matematiği yoktur: yer değiştirmeyi modeldeki araçlarla aynı fonksiyon (`tools.apply_tools`) hesaplar.
+- **Hazır şablonlar (kişiye göre):** Düz sırt, Kalkık uç, İnce uç, Doğal küçültme. "Düz sırt" kişinin sırt kemerini ölçer (orta hat kesitinin alt dış bükey zarftan farkı) ve tam o kadarını alır, sırtta basamak kalmaz. "Doğal küçültme" kemerin %60'ını alır. Sırt zaten düzse "Düz sırt" düğmesi kapalıdır.
+- **Işık modları:** "Fotoğraf" modu ışıksızdır ve fotoğrafa en yakın görünümü verir. "Şekil" modu gölgelidir ve araçların etkisini belirginleştirir.
 
 ## Kurulum (Windows)
 
@@ -88,11 +90,16 @@ Telefondan yüklemede Windows güvenlik duvarına "Özel ağlar" izni verilmeli.
 
 ## Donanım ve süreler
 
-<!-- TODO (Muhammet): test üretimindeki ölçümler; adım süreleri report.json → timings içinde -->
+Ekip fotoğraflarıyla (3 kişi, 5 fotoğraf: ön, ±45°, ±90°) ölçülen sunucu süresi (`report.json` → `timings.total`).
+Sunucu açılışta bir ısınma işi çalıştırır (modeller ve CUDA bir kez yüklenir); süreler ısınmadan sonraki işlerdir.
 
-| Donanım | Yüklemeden düzenlenebilir modele |
-|---|---|
-| Laptop, NVIDIA RTX 4060 (8 GB) | — sn |
+| Donanım | Yalnız fotoğraflar | Fotoğraflar + video |
+|---|---|---|
+| Laptop, NVIDIA RTX 3050 Laptop (4 GB), AMD Ryzen 5 5600H | 29–30 sn | 33–34 sn |
+| Laptop, NVIDIA RTX 4060 (8 GB), test üretimi | — sn | — |
+
+Adımlar (RTX 3050, yalnız fotoğraflar): ön işlem 4,5 sn, oturtma 3,6 sn, burun 2,2–2,8 sn, doku 16–17 sn, dışa aktarma 1,2 sn.
+Video ön işlemeye ~2,5 sn (çözme fotoğraflarla paralel) ve oturtmaya ~1,5–2 sn ekler.
 
 ## Mimari
 
@@ -111,7 +118,15 @@ Tarayıcı (Vite + Three.js)                  FastAPI (backend/server.py)
 
 Her adım hata verirse bir yedeğe düşer ve kullanıcıya uyarı gösterir. Ön fotoğraf kullanılamıyorsa iş net bir mesajla durur.
 
-**Burun neden kişinin kendi burnu?** <!-- TODO (Muhammet): burun landmark ağırlıkları, profil kaybı, nose.py -->
+**Burun neden kişinin kendi burnu?** Burun iki aşamada oturtulur:
+1. FLAME oturtmasında (`backend/fit.py`) burun landmark'ları diğer noktaların 3 katı ağırlık alır. Ön ve iki 45° fotoğraf burnu üç yönden görür; 45° görüşler burun derinliğini (uç çıkıklığı, sırt yüksekliği) üçgenler.
+2. FLAME'in şekil uzayı (100 boyut) bir burnun profilini tam veremez. Bu yüzden `backend/nose.py` yalnız burun bölgesindeki vertex'lere serbest bir ofset verir (çevresinde 3 halkalık yumuşak geçiş: dikiş olmaz) ve bunu şu kayıplarla oturtur:
+   - **Profil kaybı** (90° fotoğraflar varsa): burun yüzeyinden yoğun örnekler kameraya izdüşürülür ve her satırda en dıştaki nokta fotoğraftaki siluetin en dış noktasıyla karşılaştırılır (nasion'dan subnasale'ye). Sırt kemeri, uç çıkıklığı ve uç açısı buradan gelir.
+   - Ön ve 45° fotoğraflarda burun landmark'ları (×3 ağırlık); video varsa ara açı kareleri de girer.
+   - Alttan fotoğraf varsa burun deliklerinin konturu.
+   - Düzenlileştirme: pürüzsüzlük (Laplacian), fotoğrafın görmediği yerde FLAME'de kalma, sol-sağ simetri.
+
+Ekibin test fotoğraflarında 90° profil siluetinin fotoğraftan ortalama farkı yalnız FLAME ile 1,4–2,5 mm, burun ince ayarından sonra 0,2–0,6 mm (`report.json` → `nose.silhouette_err_mm`, görüş başına önce / sonra). Kanıt modu modeli bu fotoğrafların üstüne bindirerek aynı şeyi gözle gösterir.
 
 **Kaydırıcıdaki mm değeri modelde doğru mu?** Model FLAME'in metrik uzayındadır (birim metre). Ağırlığı 1 olan vertex'ler tam olarak kaydırıcı değeri kadar hareket eder; genişlik araçlarında referans çiftinin genişliği tam değer kadar değişir. Python referansı `backend/tools.py → apply_tools` ve JS uygulaması `frontend/src/deform.js` aynı formülü kullanır. `npm test` ve arayüzdeki "Ölçek doğrulaması" paneli bunu sınar.
 

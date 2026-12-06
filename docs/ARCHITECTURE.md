@@ -76,7 +76,7 @@ v = fy · x_cam.y / x_cam.z + cy     (görüntü y'si aşağı)
 | `vertices` | (5023, 3) float32 | Burun ince ayarı **dahil** son mesh, kanonik uzay, metre |
 | `vertices_flame` | (5023, 3) float32 | Burun ince ayarı **öncesi** FLAME fit (yedek ve karşılaştırma için) |
 | `faces` | (9976, 3) int32 | FLAME üçgenleri |
-| `view_names` | (V,) str | `front`, `right45`, `left45`, `right90`, `left90`, `video_000`… |
+| `view_names` | (V,) str | `front`, `right45`, `left45`, `right90`, `left90`, `alt`; videodan seçilen kareler `video_r22`, `video_r60`, `video_l22`, `video_l60` (olanlar, bkz. `video.py`) |
 | `K` | (V, 3, 3) float32 | İç parametreler |
 | `R` | (V, 3, 3) float32 | Model → kamera dönüşümü |
 | `t` | (V, 3) float32 | Model → kamera ötelemesi |
@@ -262,6 +262,21 @@ Değer = −kemer mm sırtı tam düzler; kök ve uç yerinde kalır. 1,5 mm'den
    geçerse görüş atılır). Sonuç dizilerinin sonuna eklenir, `reproj_px_mean` ortalamasına girmez. Doku bu fotoğraftan
    burun altını, çene altını alır.
 
+**`video.py`** (F13, isteğe bağlı)
+- Girdi: `POST /api/jobs` alanı `video`; CLI'de kişi klasöründeki `video.mp4 / .mov / .m4v / .webm` (`--no-video` ile atlanır).
+  Baş sağdan sola dönerken çekilmiş 5–10 sn'lik video.
+- Çözme fotoğrafların ön işlemesiyle paralel çalışır (`video.start`). En fazla ilk 20 sn'den 40 eşit aralıklı kare
+  taranır, MediaPipe yaw'ına göre iki yanda iki bant seçilir: |yaw| 14–32° (hedef 22°) ve 52–72° (hedef 60°;
+  MediaPipe büyük açıyı eksik okur, gerçekte ~65–75°). Bantta en net karenin %60'ından net olanlar arasından hedefe
+  en yakını alınır; eğimi ön fotoğraftan 15°'den fazla farklı ya da ifadesi > 0.4 olan kare atılır.
+- Seçilen kareler fit'e `kind="video"`, ağırlık 0.5 (`VIDEO_WEIGHT`) ile ek landmark görüşü olarak girer, yanak/çene
+  oval terimi olmadan (`fit.VIDEO_OVAL`). `nose.py`'de burun landmark'ları aynı ağırlıkla kullanılır (`VIDEO_IN_NOSE`).
+  Doku video karelerini kullanmaz (sıkıştırma, hareket bulanıklığı).
+- Odak: video EXIF taşımaz; ön fotoğrafın odak / uzun kenar oranı alınır, fit'teki ortak `log f` ikisini birlikte ölçekler.
+- Video açılamazsa ya da uygun kare yoksa uyarı verilir, iş yalnız fotoğraflarla sürer (yedek zinciri, bölüm 6).
+- `report.json → video` (video yoksa `null`): `{file, fps, frames_total, duration_s, decode_s, hw, rotation, samples,
+  faces, yaw_range, selected: [{name, label, frame, time_s, yaw, pitch, sharpness}], wait_s, select_s, error?}`.
+
 **`nose.py`**
 - Burun maskesindeki vertex'lere `δ` (N×3) offset'i eklenir.
 - Kayıplar:
@@ -438,8 +453,8 @@ Ayrıntılı görev dağılımı `docs/roadmap/` altındaki kişisel dosyalardad
 - `backend/photo_warp.py → warp(job, view, values) -> np.ndarray`. Yer değiştirmeler `tools.py → apply_tools()` (Eren'in Python referansı) ile hesaplanır, görüntü dışında ayrı bir araç matematiği yazılmaz.
 
 ### 10.3 Fotoğraf üstü bindirme / kişiye özgülük kanıtı (Muhammet verir, Salih gösterir)
-- `report.json → views: [{name, width, height, K, R, t, reproj_px, oval_px, ear}]` (fotoğrafın küçültülmüş boyutuna göre; `oval_px` ±90°'de `null`). `ear` yalnız ±90°'de: `{photo_px, d0_mm, d_mm, used, note?}`, kulak arka kenarı farkı (fotoğraf − model, + : fotoğraftaki kulak daha geride), kafa derinliği düzeltmesinden önce / sonra.
-- `report.json → accuracy: {reproj_px_mean, oval_px_mean, silhouette_err_mm, intercanthal_mm, head_depth_mm, head_depth_req_mm}`. `oval_px_mean`: yanak/çene hattı noktalarının model yüz sınırına ortalama uzaklığı. `head_depth_mm`: kulak ve kafanın arkasının geriye kaydırılma miktarı (0 = düzeltme yok); `head_depth_req_mm`: kulak farkının istediği (gerilme sınırından önce).
+- `report.json → views: [{name, width, height, K, R, t, reproj_px, oval_px, kind, label, ear}]` (fotoğrafın küçültülmüş boyutuna göre; `oval_px` ±90°'de `null`). `kind`: `photo` ya da `video`; `label` video karelerinde arayüz etiketi ("Video sağ 21°"), fotoğraflarda `null`. `ear` yalnız ±90°'de: `{photo_px, d0_mm, d_mm, used, note?}`, kulak arka kenarı farkı (fotoğraf − model, + : fotoğraftaki kulak daha geride), kafa derinliği düzeltmesinden önce / sonra.
+- `report.json → accuracy: {reproj_px_mean, reproj_px_video_mean, oval_px_mean, silhouette_err_mm, intercanthal_mm, head_depth_mm, head_depth_req_mm, scalp_mm}`. `reproj_px_mean` yalnız fotoğraf fit görüşleri (alttan ve video kareleri hariç); `reproj_px_video_mean` video karelerinin ortalaması (video yoksa `null`). `oval_px_mean`: yanak/çene hattı noktalarının model yüz sınırına ortalama uzaklığı. `head_depth_mm`: kulak ve kafanın arkasının geriye kaydırılma miktarı (0 = düzeltme yok); `head_depth_req_mm`: kulak farkının istediği (gerilme sınırından önce).
 - Ön yüz bu kamerayla mesh'i fotoğrafın üstüne çizer (dönüşüm formülü Salih'in yol haritasında).
 
 ### 10.4 Hazır şablonlar (Eren tanımlar, Salih gösterir)
