@@ -81,7 +81,7 @@ def tools_json(verts: np.ndarray, faces: np.ndarray, masks: dict, refs: dict[str
         "tools": tools.build(verts, faces, masks, refs, fi),
         "ref_vertex": {k: first[i] for k, i in refs.items()},
         "metrics": tools.METRICS,      # bolum 10.1, hesap: tools.compute_metrics / frontend metrics.js
-        "presets": tools.PRESETS,      # bolum 10.4
+        "presets": tools.presets(verts, faces, refs),      # bolum 10.4, sirt kemeri kisiye gore
     }
 
 

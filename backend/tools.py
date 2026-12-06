@@ -25,14 +25,17 @@ NOSE_REFS_JSON = config.ASSETS / "nose_refs.json"
 
 # id, etiket, birim, min, max, op, eksen, merkez(ler), r_in, r_out (mm), referans gorunum, scale_x referans cifti
 TOOL_SPECS = [
-    # Merkez tek nokta degil sirt cizgisi (nasion->pronasale arasi %30-%75): sirt cukurlasmadan duzlesir.
+    # Sirt boyunca agirlik kisinin kendi kemerinin seklidir (hump_profile): deger = -kemer mm sirti tam duzler,
+    # uclarda (koke ve uc lobulune) sifira yumusak iner. Yanlara dogru orta hattan uzaklikla (r) azalir.
     dict(id="dorsal_hump", label="Sırt kemeri", unit="mm", min=-4, max=2, op="translate", axis=[0, 0, 1],
-         centers=["dorsal_line"], r=(3, 10), view="right90"),
+         centers=["dorsal_hump"], r=(3, 10), view="right90", profile="hump"),
     dict(id="tip_projection", label="Uç çıkıklığı", unit="mm", min=-4, max=4, op="translate", axis=[0, 0, 1],
          centers=["pronasale"], r=(3, 14), view="right90"),
     # Sag el kuralinda +X etrafinda pozitif donus ucu ASAGI indirir; "+ = uc yukari" icin eksen -X.
+    # Kolumella da merkez: uc lobulunun alt yuzu butun doner (yoksa gecis kolumellada biter, burun-dudak acisi
+    # 8 derecede ~0.5 derece degisirdi); sirt tarafinda gecis eskisi gibi uctan 4 mm sonra baslar (kirilma yok).
     dict(id="tip_rotation", label="Uç kalkıklığı", unit="°", min=-15, max=15, op="rotate", axis=[-1, 0, 0],
-         centers=["pronasale"], r=(4, 14), view="right90", pivot="subnasale"),
+         centers=["pronasale", "columella"], r=(4, 14), view="right90", pivot="subnasale"),
     dict(id="tip_width", label="Uç genişliği", unit="mm", min=-3, max=1, op="scale_x",
          centers=["pronasale"], r=(4, 10), view="bottom", ref_pair=("dome_l", "dome_r")),
     dict(id="alar_base", label="Kanat tabanı genişliği", unit="mm", min=-4, max=2, op="scale_x",
@@ -218,11 +221,100 @@ def dorsal_line(v: np.ndarray, refs: dict[str, int], t0: float = 0.30, t1: float
     return sorted(best.values())
 
 
+HUMP_TAPER = (0.72, 0.95)   # nasion->pronasale oraninda: uc lobulu korunur, kemer agirligi burada sifira iner
+HUMP_MIN_MM = 0.3           # bundan kucuk kemer yok sayilir: sirt zaten duz, "Duz sirt" sablonu kapali
+HUMP_GENERIC = (0.2, 0.85)  # kemer yoksa kaydiricinin genel can egrisi bu aralikta (ortada en yuksek)
+HUMP_BLEND_MM = 1.5         # bundan kucuk kemer genel egriyle karisir (dar kemer -4'te cukur acmasin)
+
+
+def midline_section(v: np.ndarray, f: np.ndarray, y_lo: float, y_hi: float, step: float = 0.25 * MM):
+    """Mesh'in x = 0 duzlemiyle kesiti: [y_lo, y_hi] icinde her y icin en ondeki z (dis profil). (ys, z)."""
+    tri = f[(v[f, 0].min(1) <= 0) & (v[f, 0].max(1) > 0) & (v[f, 2].max(1) > 0)
+            & (v[f, 1].max(1) >= y_lo) & (v[f, 1].min(1) <= y_hi)]
+    pts = []
+    for a, b in ((0, 1), (1, 2), (2, 0)):
+        pa, pb = v[tri[:, a]], v[tri[:, b]]
+        cross = (pa[:, 0] > 0) != (pb[:, 0] > 0)
+        s = np.where(cross, pa[:, 0] / np.where(cross, pa[:, 0] - pb[:, 0], 1.0), np.nan)
+        pts.append(pa[:, 1:] + s[:, None] * (pb[:, 1:] - pa[:, 1:]))          # (T, 2) y, z ya da nan
+    P = np.stack(pts, 1)                                                     # (T, 3, 2)
+    order = np.argsort(np.isnan(P[..., 0]), axis=1, kind="stable")[:, :2]     # her ucgenin iki kesisimi
+    A = np.take_along_axis(P, order[..., None], 1)
+    ok = np.isfinite(A).all((1, 2))
+    a, b = A[ok, 0], A[ok, 1]                                               # dogru parcalari
+    ys = np.arange(y_lo, y_hi + step / 2, step)
+    dy = np.where(np.abs(b[:, 0] - a[:, 0]) > 1e-12, b[:, 0] - a[:, 0], 1e-12)
+    u = (ys[:, None] - a[None, :, 0]) / dy[None]
+    inside = (u >= 0) & (u <= 1)
+    z = np.where(inside, a[None, :, 1] + u * (b[None, :, 1] - a[None, :, 1]), -np.inf).max(1)
+    good = np.isfinite(z)
+    return ys[good], z[good]
+
+
+def lower_hull(x: np.ndarray, z: np.ndarray) -> np.ndarray:
+    """x artan noktalarin arkadan (kucuk z) dis bukey zarfi, her x'te. Kemer gibi one cikintilarin altindan gecer."""
+    h: list[tuple[float, float]] = []
+    for p in zip(x.tolist(), z.tolist()):
+        while len(h) >= 2 and ((h[-1][0] - h[-2][0]) * (p[1] - h[-2][1])
+                               - (h[-1][1] - h[-2][1]) * (p[0] - h[-2][0])) <= 0:
+            h.pop()
+        h.append(p)
+    H = np.asarray(h)
+    return np.interp(x, H[:, 0], H[:, 1])
+
+
+def _bell(t: np.ndarray) -> np.ndarray:
+    """Genel sirt egrisi: HUMP_GENERIC araliginda sin^2 (uclarda egimi de sifir), ortada 1."""
+    a, b = HUMP_GENERIC
+    return np.where((t > a) & (t < b), np.sin(np.pi * (t - a) / (b - a)) ** 2, 0.0)
+
+
+def hump_profile(v: np.ndarray, f: np.ndarray, refs: dict[str, int]) -> tuple[np.ndarray, float, float]:
+    """Sirt kemeri: (L, duzleme mm, kemer mm). L her vertex icin sirt boyu agirligi, sirt cizgisinde en buyugu 1.
+
+    Orta hat profili nasion->pronasale arasinda kesilir; arkadan dis bukey zarf kemerin altindan gecen duz cizgidir
+    (kok cukuru ve duz sirtlarda zarf profile yapisik kalir, kemer 0). Kemer = profil - zarf, uc lobulunde
+    (HUMP_TAPER) sifira iner. Deger = -duzleme mm: sirt cizgisi zarfa iner (duz), kok ve uc yerinde kalir.
+    Kucuk kemer dar olabilir; kaydirici -4'e cekilince dar cukur acmasin diye HUMP_BLEND_MM'nin altinda genel
+    egriyle karisir (duzleme degeri o zaman en kucuk karelerle). Kemer HUMP_MIN_MM'den kucukse yalniz genel egri.
+    """
+    na, pr = v[refs["nasion"]], v[refs["pronasale"]]
+    span = na[1] - pr[1]
+    tv = (na[1] - v[:, 1]) / span                                  # vertex'in sirt boyu konumu (y'ye gore)
+    centers = dorsal_line(v, refs, 0.0, HUMP_TAPER[1])
+    t = e = None
+    e_v = np.zeros(len(v))
+    try:
+        ys, z = midline_section(v, f, pr[1], na[1])
+        t = (na[1] - ys) / span
+        o = np.argsort(t)
+        t, z = t[o], z[o]
+        e = (z - lower_hull(t, z)) * (1.0 - smoothstep(HUMP_TAPER[0], HUMP_TAPER[1], t))
+        k = np.exp(-0.5 * (np.arange(-6, 7) * 0.25 / 0.6) ** 2)    # 0.6 mm Gauss: zarf koselerini yumusat
+        e = np.convolve(np.pad(e, 6, mode="edge"), k / k.sum(), mode="valid")
+        e_v = np.interp(tv, t, e, left=0.0, right=0.0)
+    except (ValueError, IndexError):                                # kesit bulunamadi: genel egri
+        t = None
+    h = float(e_v[centers].max(initial=0.0))
+    if t is None or h < HUMP_MIN_MM * MM:
+        g = _bell(tv)
+        return g / max(float(g[centers].max(initial=0.0)), 1e-9), 0.0, h / MM
+    lam = max(0.0, HUMP_BLEND_MM * MM - h)
+    L = e_v + lam * _bell(tv)
+    n = float(L[centers].max())
+    if lam == 0.0:
+        return L / n, h / MM, h / MM
+    Lt = (e + lam * _bell(t)) / n                                   # sirt boyunca: a * Lt ~ e (en kucuk kareler)
+    return L / n, float(e @ Lt) / float(Lt @ Lt) / MM, h / MM
+
+
 def _centers(v: np.ndarray, refs: dict[str, int], name: str) -> list[int]:
     if name == "dorsal_line":
         return dorsal_line(v, refs)
     if name == "dorsal_full":                            # nasion'dan uca tum sirt
         return dorsal_line(v, refs, 0.05, 1.0)
+    if name == "dorsal_hump":                           # kemer: kokten uc lobulune (HUMP_TAPER)
+        return dorsal_line(v, refs, 0.0, HUMP_TAPER[1])
     if name == "supratip":                               # uctan hemen once, sirtin son %15'i
         return dorsal_line(v, refs, 0.80, 0.90)
     return [refs[name]]
@@ -239,11 +331,13 @@ def tool_weights(v: np.ndarray, f: np.ndarray, masks: dict, refs: dict[str, int]
             regions[rings] = dilate(masks["nose"], graph, rings=rings)
         region = regions[rings]
         centers = [i for c in spec["centers"] for i in _centers(v, refs, c)]
+        hump = spec.get("profile") == "hump"
         r_in, r_out = spec["r"][0] * MM, spec["r"][1] * MM
         d = dijkstra(graph, indices=centers, limit=4 * r_out).min(0)   # simetrik: merkezlerin minimumu
-        if "ref_pair" in spec:
+        full = spec.get("ref_pair") or spec.get("full")
+        if full:
             # Kisiye gore: referans noktalari tam agirlik bolgesinde kalsin (w = 1), gecis genisligi ayni.
-            d_ref = max(d[refs[n]] for n in spec["ref_pair"])
+            d_ref = max(d[refs[n]] for n in full)
             grow = max(0.0, d_ref + 0.5 * MM - r_in)
             r_in, r_out = r_in + grow, r_out + grow
         w = 1.0 - smoothstep(r_in, r_out, d)
@@ -255,6 +349,8 @@ def tool_weights(v: np.ndarray, f: np.ndarray, masks: dict, refs: dict[str, int]
                 name, mm = spec[key]
                 d_fix = dijkstra(graph, indices=[refs[name]], limit=2 * mm * MM).min(0)
                 w = w * smoothstep(0.0, mm * MM, d_fix)
+        if hump:                                             # sirt boyunca kisinin kemer sekli
+            w = w * hump_profile(v, f, refs)[0]
         cut = float(w[~region].max(initial=0.0))
         w[~region] = 0.0
         out[spec["id"]] = (w, cut)
@@ -371,14 +467,39 @@ METRICS = [
     dict(id="alar_intercanthal_ratio", label="Kanat / göz arası oranı", unit="", normal=[0.9, 1.1]),
 ]
 
-PRESETS = [
-    dict(id="straight_dorsum", label="Düz sırt", values={"dorsal_hump": -3}),
+PRESETS = [   # sirt kemeri degerleri kisiye gore yazilir (presets()); burada kemer 0 iken hali
+    dict(id="straight_dorsum", label="Düz sırt", values={"dorsal_hump": 0}),
     dict(id="upturned_tip", label="Kalkık uç", values={"tip_rotation": 8, "tip_projection": 1}),
     dict(id="refined_tip", label="İnce uç", values={"tip_width": -2, "alar_base": -1.5}),
     dict(id="natural_reduction", label="Doğal küçültme",
-         values={"dorsal_hump": -2, "tip_projection": -1, "tip_rotation": 3, "tip_width": -1,
+         values={"dorsal_hump": 0, "tip_projection": -1, "tip_rotation": 3, "tip_width": -1,
                  "alar_base": -1.5, "dorsum_width": -0.5}),
 ]
+NATURAL_HUMP = 0.6   # "Dogal kucultme" kemerin bu kadarini alir (sirt hafif dogal egriligini korur)
+
+
+def presets(v: np.ndarray, f: np.ndarray, refs: dict[str, int]) -> list[dict]:
+    """tools.json -> presets: sirt kemeri kisinin olculen kemerinden (hump_profile).
+
+    "Duz sirt" kemeri tam alir; kemer yoksa (sirt zaten duz) dugme kapali gelir, aciklamasi title'da.
+    """
+    _, amount, h = hump_profile(v, f, refs)
+    spec = next(s for s in TOOL_SPECS if s["id"] == "dorsal_hump")
+    full = round(-min(amount, -spec["min"]), 1)
+    out = []
+    for p in PRESETS:
+        p = {**p, "values": dict(p["values"])}
+        if p["id"] == "straight_dorsum":
+            p["values"]["dorsal_hump"] = full
+            if h < HUMP_MIN_MM:
+                p.update(disabled=True, title="Sırt zaten düz: alınacak kemer yok.")
+            else:
+                p["title"] = f"Sırt kemerini alır ({h:.1f} mm).".replace(".", ",", 1)   # arayüz: ondalık virgül
+        elif "dorsal_hump" in p["values"]:
+            p["values"]["dorsal_hump"] = round(NATURAL_HUMP * full, 1)
+        p["values"] = {k: val for k, val in p["values"].items() if val != 0}
+        out.append(p)
+    return out
 
 
 def _angle_yz(at: np.ndarray, p: np.ndarray, q: np.ndarray) -> float:

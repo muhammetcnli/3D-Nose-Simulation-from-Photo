@@ -182,15 +182,20 @@ Bu yüzden sıra önemli değildir. Başka araç aktif değilken ağırlığı 1
 
 | Araç (id) | op | Merkez / bölge | Başlangıç yarıçapları (iç → dış) | Referans görünüm |
 |---|---|---|---|---|
-| Sırt kemeri `dorsal_hump` (−4/+2 mm) | translate, axis +Z | sırt çizgisi (nasion→pronasale %30–%75, orta hat) | 3 → 10 mm | `right90` |
+| Sırt kemeri `dorsal_hump` (−4/+2 mm) | translate, axis +Z | sırt çizgisi (nasion→pronasale %0–%95, orta hat) × kişinin kemer şekli\*\* | 3 → 10 mm | `right90` |
 | Uç çıkıklığı `tip_projection` (±4 mm) | translate, axis +Z | pronasale | 3 → 14 mm | `right90` |
-| Uç kalkıklığı `tip_rotation` (±15°) | rotate, axis **−X**, pivot subnasale (+ = uç yukarı) | pronasale | 4 → 14 mm | `right90` |
+| Uç kalkıklığı `tip_rotation` (±15°) | rotate, axis **−X**, pivot subnasale (+ = uç yukarı) | pronasale, columella | 4 → 14 mm | `right90` |
 | Uç genişliği `tip_width` (−3/+1 mm) | scale_x, ref_pair = dome_l–dome_r | pronasale | 4 → 10 mm* | `bottom` |
 | Kanat tabanı `alar_base` (−4/+2 mm) | scale_x, ref_pair = alar_l–alar_r | alar_l, alar_r (yansımalı) | 3 → 10 mm* | `bottom` |
 | Sırt genişliği `dorsum_width` (±2 mm) | scale_x, ref_pair = dorsum_l–dorsum_r | sırt çizgisi | 4 → 10 mm* | `front` |
 
 \* scale_x araçlarında iç yarıçap kişiye göre büyütülür: `ref_pair` noktaları merkeze iç yarıçaptan uzaksa
 `r_in` ve `r_out` aynı miktar artırılır (geçiş genişliği sabit). Böylece referans noktalarında ağırlık her zaman 1 olur.
+
+\*\* `dorsal_hump` ağırlığı ayrıca sırt boyunca kişinin kemer şekliyle çarpılır (`tools.hump_profile`): orta hat kesitinin
+arkadan dış bükey zarfı kemerin altından geçen düz çizgidir, kemer = profil − zarf, uç lobülünde (%72–%95) sıfıra iner.
+Değer = −kemer mm sırtı tam düzler; kök ve uç yerinde kalır. 1,5 mm'den küçük kemer genel çan eğrisiyle karışır
+(dar kemer −4'te çukur açmasın), 0,3 mm'den küçükse yalnız genel eğri (%20–%85, sin²) kullanılır.
 
 - **Ağırlık:** `w = 1 − smoothstep(r_in, r_out, geodesic(v, merkez))` uygulanır ve sonuç dilate edilmiş burun maskesiyle sınırlanır.
   Jeodezik mesafe mesh kenar grafında `scipy.sparse.csgraph.dijkstra` ile bulunur (5023 vertex, ~10 ms).
@@ -438,7 +443,9 @@ Ayrıntılı görev dağılımı `docs/roadmap/` altındaki kişisel dosyalardad
 - Ön yüz bu kamerayla mesh'i fotoğrafın üstüne çizer (dönüşüm formülü Salih'in yol haritasında).
 
 ### 10.4 Hazır şablonlar (Eren tanımlar, Salih gösterir)
-- `tools.json → presets: [{id, label, values: {tool_id: value}}]`. Örnek: "Düz sırt", "Kalkık uç", "İnce uç", "Doğal küçültme".
+- `tools.json → presets: [{id, label, values: {tool_id: value}, title?, disabled?}]`. "Düz sırt", "Kalkık uç", "İnce uç", "Doğal küçültme".
+- Sırt kemeri değeri kişiye göre yazılır (`tools.presets`): "Düz sırt" kemerin tamamını, "Doğal küçültme" %60'ını alır.
+  Kemer yoksa (sırt zaten düz) "Düz sırt" `disabled: true` gelir; `title` düğmenin açıklamasıdır.
 
 ### 10.5 Fark haritası, ölçüm çizgileri, pafta, süre göstergesi (Salih)
 - Sadece ön yüz. `tools.json` ve `report.json` dışında yeni veri gerekmez.

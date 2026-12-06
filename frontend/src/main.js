@@ -345,7 +345,10 @@ $("btn-reset").addEventListener("click", async () => {
 function buildPresets(presets) {
   $("presets-section").classList.toggle("hidden", presets.length === 0);
   const box = $("presets");
-  box.innerHTML = presets.map((p) => `<button type="button" data-preset="${p.id}">${p.label}</button>`).join("");
+  // disabled / title: kişiye göre (ör. sırt zaten düzse "Düz sırt" kapalı ve nedeni üzerinde)
+  const attr = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+  box.innerHTML = presets.map((p) => `<button type="button" data-preset="${attr(p.id)}"`
+    + `${p.title ? ` title="${attr(p.title)}"` : ""}${p.disabled ? " disabled" : ""}>${attr(p.label)}</button>`).join("");
   box.onclick = async (e) => {
     const b = e.target.closest("button[data-preset]");
     const p = presets.find((x) => x.id === b?.dataset.preset);
