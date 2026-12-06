@@ -109,6 +109,11 @@ GAIN_MIN, GAIN_MAX = 0.8, 1.25
 # goz kuresinin baska yerindedir (karisinca irisde soluk 'hayalet'). On gormuyorsa yan gorus yine tek kaynaktir.
 FRONT_REGION_W = 0.1
 FRONT_REGIONS = ("eye_region", "left_eyeball", "right_eyeball", "lips")
+# ±90° gorusler goz bolgesinin cevresinde de (burun koku, ic goz kosesi yani) kisilir: profilde bu yuzey sıyirarak
+# gorulur ve modelin gozu fotograftakinden birkac mm geride kalinca (basik orta yuz, alcak burun koku) fotograftaki
+# goz / kirpik burun kokune boyaniyordu (Commons mugshot seti). On ve 45° bu bolgeyi dik gorur. Goz bolgesine
+# uzaklik (m): ilkinde tam kisma, ikincisinde etkisiz.
+EYE_MARGIN_90 = (0.006, 0.012)
 VIEW_ORDER = ("front", "right45", "left45", "right90", "left90", "alt")
 # Burun deligi ici: hicbir fotografin gormedigi delik ici mesh dolgusuyla ten rengi kaliyordu (alttan bakista
 # burun deligi yok gibi). Delik ici, burun vertex'lerinin ortam kapanmasiyla (1.2 cm icinde carpan isin payi)
@@ -125,6 +130,22 @@ NOSTRIL_DEPTH = (0.35, 0.75)  # yumusatilmis delik ici payi: bu aralikta agiz ->
 NOSTRIL_SHADE = (0.65, 0.25)  # ten rengi carpani: delik agzi -> en derin
 NOSTRIL_AO_RAYS, NOSTRIL_AO_DIST, NOSTRIL_AO_CAND = 64, 0.012, 0.3
 NOSTRIL_SEEN = 0.15           # texel agirligi (~cos^3) bunun ustundeyse fotograf rengi tam korunur
+# Alttan fotograf varsa delik icini yalniz o boyar. On / 45 / 90 delik agzinin ic duvarini cok yatik gorur; alttan
+# fotograf gorulme payini esigin ustune tasiyinca onlarin rengi de karisima giriyordu: 90 derecede orasi burnun
+# altindaki bosluga (arka plan) denk gelir, delik kenarinda acik renkli tirtikli seritler cikiyordu (Eren).
+BOTTOM_VIEWS = ("alt",)
+# Alttan fotograf yokken de: on gorusun delik icine verdigi ten rengi alttan bakista acik "kapakcik" yapiyordu
+# (FEI 1, Commons, Salih); delik ici o zaman tamamen koyu gradyan.
+CAVITY_BOTTOM_ONLY = True
+# Alttan fotografin delik maskesi (preprocess) ile mesh'in delik ici uyusmuyorsa o texel alttan boyanmaz: kalan 1-2 px
+# hiza farkinda fotograftaki delik kolumellanin yan duvarina / kanat kenarina koyu serit olarak dusuyordu (Salih;
+# delikler kucuk, kolumella yani cok yatik gorulur). Maske golge kenarini da kapsasin diye biraz genisletilir.
+NOSTRIL_MASK_GROW = 2.0       # px @1600
+NOSTRIL_MASK_SOFT = 1.5       # px @1600: gecis
+# Alttan kameranin pozu burun disi landmark'larla PnP (6-8 px hata), burun adimi yalniz delik cevresinde duzeltir:
+# FRONT_REGION_W'nin biraktigi %10 pay bile gozde kirpik / goz kapagini cift yapiyordu (Muhammet). On ve 45 derece
+# gozu zaten iyi gorur.
+BOTTOM_EYE_W = 0.0
 
 
 # ----------------------------------------------------------------------------- yardimcilar
@@ -157,6 +178,11 @@ def load_fit(fit_path: Path) -> dict:
     if "seg_masks" in fit:                                   # sinif haritasi (preprocess.SEG_*), yoksa None
         fit["seg"] = [imread(resolve(p), cv2.IMREAD_GRAYSCALE) if str(p) and resolve(p).is_file() else None
                       for p in fit["seg_masks"]]
+    fit["nostril"] = []                                      # alttan gorus: burun deligi maskesi (views/<ad>_nostril.png)
+    for p in fit["image_paths"]:
+        q = resolve(p)
+        q = q.with_name(q.stem + "_nostril.png")
+        fit["nostril"].append(imread(q, cv2.IMREAD_GRAYSCALE) if q.is_file() else None)
     return fit
 
 
@@ -401,6 +427,17 @@ def _ao(scene, pts: np.ndarray, nrm: np.ndarray, k: int, dist: float) -> np.ndar
         th = scene.cast_rays(o3d.core.Tensor(np.concatenate([org, d], -1).reshape(-1, 6).astype(np.float32)))
         out[e] = (th["t_hit"].numpy() < dist).reshape(-1, k).mean(1)
     return out
+
+
+def nostril_agreement(mask: np.ndarray, u: np.ndarray, y: np.ndarray, cav: np.ndarray) -> np.ndarray:
+    """Alttan gorus: texel basina 0..1, fotograftaki delik (mask > 0) ile mesh'in delik ici (cav) ayni seyi
+    soyluyorsa 1. Delik disinda ve mesh teninde (cav = 0) hep 1."""
+    s = max(mask.shape) / 1600.0
+    g = max(1, int(round(NOSTRIL_MASK_GROW * s)))
+    hole = cv2.dilate((mask > 0).astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * g + 1,) * 2))
+    hole = cv2.GaussianBlur(hole.astype(np.float32), (0, 0), NOSTRIL_MASK_SOFT * s)
+    h = render.sample_bilinear(hole, u, y)
+    return cav * h + (1.0 - cav) * (1.0 - h)
 
 
 def nostril_ao(scene, verts: np.ndarray, vn: np.ndarray, tri: np.ndarray, P: np.ndarray, N: np.ndarray,
@@ -905,12 +942,26 @@ def bake_views(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict
     for name in FRONT_REGIONS:
         freg[flame_mask(name)] = 1.0
     front_reg = (freg[tri] * b).sum(1)
+    efl = np.zeros(len(verts))                               # alttan gorus gozlere hic girmez (BOTTOM_EYE_W)
+    for name in ("eye_region", "left_eyeball", "right_eyeball"):
+        efl[flame_mask(name)] = 1.0
+    eye_reg = (efl[tri] * b).sum(1)
+    front_reg90 = front_reg
+    if len(verts) == 5023:                                   # ±90°: goz bolgesinin cevresi de (EYE_MARGIN_90)
+        d_eye = cKDTree(verts[flame_mask("eye_region")]).query(verts, k=1)[0]
+        ramp = np.clip((EYE_MARGIN_90[1] - d_eye) / (EYE_MARGIN_90[1] - EYE_MARGIN_90[0]), 0.0, 1.0)
+        front_reg90 = (np.maximum(freg, ramp * ramp * (3 - 2 * ramp))[tri] * b).sum(1)
     basal_t = np.zeros(len(P))                               # burun tabani (kolumella, kanat tabani, delik cevresi)
     if len(verts) == 5023:
         nz = np.zeros(len(verts))
         nz[nose_vertices() if nose_idx is None else nose_idx] = 1.0
         c_ = np.clip((-N[:, 1] - BASAL_NY[0]) / (BASAL_NY[1] - BASAL_NY[0]), 0.0, 1.0)
         basal_t = (nz[tri] * b).sum(1) * c_ * c_ * (3 - 2 * c_)
+    nos_ao = cav_w = None                                    # burun deligi ici (texel basina kapanma; karartma da kullanir)
+    if len(verts) == 5023:
+        nos_ao = nostril_ao(scene, verts, vn, tri, P, N, nose_vertices())
+        c_ = np.clip((nos_ao - NOSTRIL_AO[0]) / (NOSTRIL_AO[1] - NOSTRIL_AO[0]), 0.0, 1.0)
+        cav_w = c_ * c_ * (3 - 2 * c_)
     t1 = time.perf_counter()
 
     acc = np.zeros((len(P), 3))
@@ -965,6 +1016,8 @@ def bake_views(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict
             ts = np.clip(out_t * skin_m / np.maximum(m, 1e-6), 0.0, 1.0)  # agirligin ten rengine giden payi
         geo = np.where(vis & photo_ok, cos ** POW, 0.0)          # maskesiz agirlik (uyum olcumu icin)
         geo[(basal_t > 0.5) & (cos < BASAL_COS)] = 0.0           # burun tabaninda suner egik ornek yok
+        if v["name"] in BOTTOM_VIEWS and v.get("nostril") is not None and cav_w is not None:
+            geo *= nostril_agreement(v["nostril"], u, y, cav_w)
         if "90" in str(v["name"]):
             geo *= profile_w
         hair_s = render.sample_bilinear((v["seg"] == SEG_HAIR).astype(np.float32), u, y) if generic else None
@@ -1013,11 +1066,17 @@ def bake_views(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict
         if k > 0:
             ws = k * ws
             if name != "front":
-                ws = ws * (1.0 - (1.0 - FRONT_REGION_W) * front_reg[sel])
+                reg = front_reg90 if name in ("right90", "left90") else front_reg
+                ws = ws * (1.0 - (1.0 - FRONT_REGION_W) * reg[sel])
+            if name in BOTTOM_VIEWS:
+                ws = ws * (1.0 - (1.0 - BOTTOM_EYE_W) * eye_reg[sel])
             if tsel is not None:                                 # ten dolgusuna giden pay fotograf karisimina girmez
                 tone_w[sel] += ws * tsel
                 ws = ws * (1.0 - tsel)
             used.append((name, sel, ws, col))
+    if cav_w is not None and (CAVITY_BOTTOM_ONLY or any(u_[0] in BOTTOM_VIEWS for u_ in used)):   # delik ici: alttan
+        used = [(name, sel, ws if name in BOTTOM_VIEWS else ws * (1.0 - cav_w[sel]), col)
+                for name, sel, ws, col in used]
     used.sort(key=lambda x: VIEW_ORDER.index(x[0]) if x[0] in VIEW_ORDER else len(VIEW_ORDER))
     detail_w = {name: (np.flatnonzero(sel).astype(np.int32), ws.astype(np.float32)) for name, sel, ws, _ in used}
     info["gain"] = blend_two_band(len(verts), tri, b, face, used, acc, wsum)
@@ -1114,7 +1173,7 @@ def bake_views(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict
             col[ix] = (1.0 - alpha)[:, None] * col[ix] + alpha[:, None] * ec
     if len(verts) == 5023:                                      # burun deligi ici: gorulmeyen kisim, ten -> koyu gradyan
         nidx = nose_vertices()
-        ao = nostril_ao(scene, verts, vn, tri, P, N, nidx)
+        ao = nos_ao
         sstep = lambda x, lo, hi: (lambda c: c * c * (3 - 2 * c))(np.clip((x - lo) / (hi - lo), 0.0, 1.0))  # noqa: E731
         cav = sstep(ao, *NOSTRIL_AO)
         # doku uzayinda yumusatma (gecerli texel'lerle normalize: UV bosluguna tasmaz); mm -> texel burun yuzeyinde
@@ -1302,7 +1361,8 @@ def views_from_fit(fit: dict) -> list[dict]:
     return [{"name": str(n), "K": fit["K"][i], "R": fit["R"][i], "t": fit["t"][i],
              "image": fit["images"][i], "image_hr": hr[i], "mask": fit["masks"][i],
              "person": fit["person"][i] if "person" in fit else None,
-             "seg": fit["seg"][i] if "seg" in fit else None} for i, n in enumerate(fit["view_names"])
+             "seg": fit["seg"][i] if "seg" in fit else None,
+             "nostril": fit["nostril"][i] if fit.get("nostril") else None} for i, n in enumerate(fit["view_names"])
             if not str(n).startswith("video_")]
 
 

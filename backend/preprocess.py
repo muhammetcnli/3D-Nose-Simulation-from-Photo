@@ -654,6 +654,9 @@ def save_views(result: PreprocessResult, out_dir: str | Path) -> dict[str, dict[
         if v.seg is not None:
             p["seg"] = vdir / f"{n}_seg.png"
             imwrite(p["seg"], v.seg)
+        if v.nostril_mask is not None:                   # alttan: burun delikleri (0 / 1 / 2), doku okur
+            p["nostril"] = vdir / f"{n}_nostril.png"
+            imwrite(p["nostril"], v.nostril_mask)
         paths[n] = {k: _rel(x) for k, x in p.items()}
     return paths
 

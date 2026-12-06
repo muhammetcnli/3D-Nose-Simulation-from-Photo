@@ -56,13 +56,20 @@ def _preprocessor():
 # oturtulursa poz ~30° yanlış çıkar: siluet tutar ama yanak / şakak dokusu fotoğraftaki göz ve dudaktan örneklenir
 # ("hayalet göz"). Yüz bulunan ve |yaw| bu sınırın altında kalan "90°" görüş, 45°'ler gibi landmark'larla oturtulur.
 SEMI_PROFILE_MAX_YAW = 65.0
+# Ama MediaPipe gerçek 90° profili de ~50° okur ve bazen yüz bulur (Commons mugshot seti: −54°). Böyle bir görüş
+# landmark'la oturtulunca kamera ~20° kayar: burun profili fotoğrafa oturmaz (siluet 3.8 mm), burun köküne
+# fotoğraftaki göz boyanır. Yaw ikisini ayırmıyor (FEI yarı profiller de 46-56°). Ayıran: görüşün yakın taraf
+# landmark'ları (yakın göz, kaş, ağız köşesi, orta hat) profil kamerasıyla ne kadar tutuyor, yarı profil
+# kamerasıyla ne kadar. Oran (profil / yarı profil, mm): gerçek profil 6.1, FEI yarı profiller 9.3-27 (9 görüş).
+# Önce profil olarak oturtulur; aday varsa yarı profil olarak da oturtulur, oran bu sınırın altındaysa profil kalır.
+SEMI_RATIO_MIN = 7.5
 
 
-def promote_semi_profiles(pr) -> list[str]:
-    """Yüzü bulunan yarı profil "90°" görüşlerine landmark ver (fit onları landmark görüşü sayar). Değişen adlar."""
+def semi_profile_candidates(pr) -> dict:
+    """Yüzü bulunan "90°" görüşleri: {ad: landmark bilgisi} (görüşe atanmaz, bkz. promote)."""
     from backend.preprocess import _GL2CV
     pre = _preprocessor()
-    done = []
+    out = {}
     for n, vd in pr.views.items():
         if not n.endswith("90") or vd.landmarks is not None:
             continue
@@ -77,15 +84,101 @@ def promote_semi_profiles(pr) -> list[str]:
             yaw = float(np.degrees(np.arctan2(Rmp[2, 0], Rmp[0, 0])))
             if abs(yaw) > SEMI_PROFILE_MAX_YAW or (yaw > 0) != (n == "right90"):   # yön tutmuyorsa dokunma
                 continue
-            vd.landmarks = np.array([(p.x * W, p.y * H, p.z * W) for p in res.face_landmarks[0]], dtype=np.float64)
-            vd.R_init = _GL2CV @ Rmp
-            vd.yaw = yaw
-            vd.pitch = float(np.degrees(np.arcsin(np.clip(-Rmp[1, 2], -1, 1))))
-            vd.blendshapes = {c.category_name: float(c.score) for c in res.face_blendshapes[0]}
-            done.append(f"{n} (yaw {yaw:.0f}°)")
+            out[n] = {"landmarks": np.array([(p.x * W, p.y * H, p.z * W) for p in res.face_landmarks[0]],
+                                            dtype=np.float64),
+                      "R_init": _GL2CV @ Rmp, "yaw": yaw,
+                      "pitch": float(np.degrees(np.arcsin(np.clip(-Rmp[1, 2], -1, 1)))),
+                      "blendshapes": {c.category_name: float(c.score) for c in res.face_blendshapes[0]}}
         except Exception as e:                               # noqa: BLE001  profil olarak kalsın
             print(f"[pipeline] {n}: yarı profil kontrolü atlandı ({type(e).__name__}: {e})")
-    return done
+    return out
+
+
+_SEMI_FIELDS = ("landmarks", "R_init", "yaw", "pitch", "blendshapes")
+
+
+def promote(pr, cands: dict, names) -> dict:
+    """Adayları landmark görüşü yap (fit onları 45°'ler gibi oturtur). Dönüş: eski alanlar (unpromote için)."""
+    saved = {}
+    for n in names:
+        vd = pr.views[n]
+        saved[n] = {k: getattr(vd, k) for k in _SEMI_FIELDS}
+        for k in _SEMI_FIELDS:
+            setattr(vd, k, cands[n][k])
+    return saved
+
+
+def unpromote(pr, saved: dict) -> None:
+    for n, fields in saved.items():
+        for k, val in fields.items():
+            setattr(pr.views[n], k, val)
+
+
+def near_side_err_mm(res, name: str, lmk: np.ndarray) -> float:
+    """Görüşün kamerasıyla yakın taraf + orta hat landmark'larının fotoğraftakine medyan uzaklığı (mm, yüz derinliğinde).
+
+    Uzak taraf noktaları profilde görünmez, MediaPipe onları uydurur: sayılmaz."""
+    from backend.flame import get_flame
+    fl = get_flame()
+    k = list(res.view_names).index(name)
+    K, R, t = (np.asarray(a, np.float64) for a in (res.K[k], res.R[k], res.t[k]))
+    side = np.sign((-R.T @ t)[0])                                  # kamera hangi yanda (model +X / −X)
+    P = fl.landmarks_3d(np.asarray(res.vertices, np.float64))
+    near = ((P[:, 0] * side > 0.015) | (np.abs(P[:, 0]) < 0.005)) & (P[:, 2] > -0.02)
+    if near.sum() < 10:
+        return float("nan")
+    pc = P[near] @ R.T + t
+    uv = pc @ K.T
+    uv = uv[:, :2] / uv[:, 2:3]
+    e = np.linalg.norm(uv - lmk[np.asarray(fl.lmk_mp_index)[near], :2], axis=1)
+    return float(np.median(e * pc[:, 2] / K[0, 0]) * 1000)
+
+
+def _fit_views(views, fallback):
+    from backend.fit import fit
+    try:
+        return fit(views)
+    except Exception as e:
+        try:
+            res = fit(views, steps_shape=0)
+            fallback("fit", e, "rijit fit, β = 0", "Yüz şekli oturtulamadı; ortalama baş şekli kullanıldı.")
+            return res
+        except Exception as e2:
+            raise PipelineError("Fotoğraflardan baş pozu bulunamadı. Yüzün net göründüğü fotoğraflarla "
+                                "tekrar deneyin.") from e2
+
+
+def fit_with_semi_profiles(pr, fallback) -> tuple:
+    """Fit; yüzü bulunan "90°" görüşler için profil / yarı profil kararı (SEMI_RATIO_MIN). Dönüş: (res, karar bilgisi)."""
+    cands = semi_profile_candidates(pr)
+    res = _fit_views(pr.views, fallback)                 # profil olarak (varsayılan yol)
+    if not cands:
+        return res, {}
+    info = {n: {"mp_yaw": round(c["yaw"], 1)} for n, c in cands.items()}
+    res_prof, saved = res, {}
+    try:
+        from backend.fit import fit
+        e_prof = {n: near_side_err_mm(res, n, c["landmarks"]) for n, c in cands.items()}
+        saved = promote(pr, cands, cands)
+        res_semi = fit(pr.views)
+        e_semi = {n: near_side_err_mm(res_semi, n, c["landmarks"]) for n, c in cands.items()}
+        keep = []
+        for n in cands:
+            ratio = e_prof[n] / max(e_semi[n], 0.3)
+            info[n].update(near_mm_profile=round(e_prof[n], 1), near_mm_semi=round(e_semi[n], 1),
+                           ratio=round(ratio, 1), semi=bool(ratio >= SEMI_RATIO_MIN))
+            if ratio >= SEMI_RATIO_MIN:                  # nan karşılaştırması False: profil kalır
+                keep.append(n)
+        unpromote(pr, {n: f for n, f in saved.items() if n not in keep})
+        if len(keep) == len(cands):
+            res = res_semi
+        elif keep:
+            res = _fit_views(pr.views, fallback)
+    except Exception as e:                               # noqa: BLE001  karar verilemezse profil kalır
+        print(f"[pipeline] yarı profil kararı atlandı ({type(e).__name__}: {e})")
+        unpromote(pr, saved)                             # saved eski alanları tutar: tekrar çağırmak zararsız
+        res = res_prof
+    return res, info
 
 
 def save_full_res(pr, job_dir: Path) -> None:
@@ -176,19 +269,11 @@ def run(job_dir: str, images: dict[str, str], progress_cb) -> dict:
 
     # ---- 2) fit
     step("fit")
-    semi = promote_semi_profiles(pr)
-    if semi:
-        print(f"[pipeline] yarı profil, landmark ile oturtulacak: {', '.join(semi)}")
-    res = None
-    try:
-        res = fit(pr.views)
-    except Exception as e:
-        try:
-            res = fit(pr.views, steps_shape=0)
-            fallback("fit", e, "rijit fit, β = 0", "Yüz şekli oturtulamadı; ortalama baş şekli kullanıldı.")
-        except Exception as e2:
-            raise PipelineError("Fotoğraflardan baş pozu bulunamadı. Yüzün net göründüğü fotoğraflarla "
-                                "tekrar deneyin.") from e2
+    res, semi_info = fit_with_semi_profiles(pr, fallback)
+    if semi_info:
+        print("[pipeline] 90° görüşlerde yüz bulundu: " + ", ".join(
+            f"{n} {'yarı profil' if i.get('semi') else 'profil'} (yaw {i['mp_yaw']:.0f}°, oran {i.get('ratio')})"
+            for n, i in semi_info.items()))
     for w in res.warnings:
         warn(w)
     vertices_flame = res.vertices.copy()
@@ -200,6 +285,12 @@ def run(job_dir: str, images: dict[str, str], progress_cb) -> dict:
         from backend import nose
         nres = nose.refine(pr.views, res)
         res.vertices = nres.vertices
+        # Alttan kameranın PnP kayması: burun adımı delik konturlarına oturtmak için kameraya 2B öteleme buluyor
+        # (Eren: 13 px). Doku da aynı kamerayla boyamazsa fotoğraftaki delik kanat kenarına, ten deliğin içine düşer.
+        for n, (dx, dy) in nres.camera_shift_px.items():
+            k = res.view_names.index(n)
+            res.K[k][0, 2] += dx
+            res.K[k][1, 2] += dy
     except Exception as e:
         res.vertices = vertices_flame
         fallback("nose", e, "vertices_flame", "Burun ince ayarı yapılamadı; FLAME burnu kullanıldı.")
@@ -267,6 +358,8 @@ def run(job_dir: str, images: dict[str, str], progress_cb) -> dict:
                      "scalp_mm": round(float(getattr(res, "scalp_mm", 0.0)), 1)},
         # video: dosya, süre, taranan kare, yaw aralığı ve fit'e giren kareler (yoksa None)
         "video": _jsonable(vinfo),
+        # yüzü bulunan 90° görüşler: profil mi yarı profil mi oturtuldu (SEMI_RATIO_MIN; yoksa {})
+        "semi_profiles": _jsonable(semi_info),
         "nose": None if nres is None else {
             "silhouette_err_mm": {n: {"flame": round(a, 2), "nose": round(b, 2)}
                                   for n, (a, b) in nres.silhouette_err_mm.items()},

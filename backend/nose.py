@@ -63,6 +63,7 @@ class NoseResult:
     silhouette_err_mm: dict = field(default_factory=dict)      # görüş → (önce, sonra), burun ucu derinliğinde
     landmark_err_px: dict = field(default_factory=dict)        # görüş → (önce, sonra) burun landmark'ları
     nostril_err_px: dict = field(default_factory=dict)         # alttan görüş → (önce, sonra) delik kontur chamfer'ı
+    camera_shift_px: dict = field(default_factory=dict)        # alttan görüş → (dx, dy): kameranın 2B ötelemesi
     max_delta_mm: float = 0.0
     timings: dict = field(default_factory=dict)
 
@@ -342,6 +343,7 @@ def refine(views: dict, res, steps: int = STEPS, verbose: bool = False) -> NoseR
         silhouette_err_px={n: (sil0[n], sil1[n]) for n in prof}, silhouette_err_mm=mm,
         landmark_err_px={n: (lmk0[n], lmk1[n]) for n in lmk0},
         nostril_err_px={n: (nos0[n], nos1[n]) for n in nos0},
+        camera_shift_px={n: tuple(float(x) for x in shift[n].detach()) for n in shift},
         max_delta_mm=float(np.linalg.norm(delta, axis=1).max() * 1000),
         timings={"setup": t1 - t0, "optimize": t2 - t1})
 

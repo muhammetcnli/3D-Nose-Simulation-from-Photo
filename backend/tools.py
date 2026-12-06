@@ -211,7 +211,13 @@ def dorsal_line(v: np.ndarray, refs: dict[str, int], t0: float = 0.30, t1: float
     """Sirt cizgisi: orta hatta (|x| < 2 mm), nasion->pronasale yuksekliginin t0..t1 arasindaki en ondeki vertex'ler."""
     na, pr = v[refs["nasion"]], v[refs["pronasale"]]
     y_hi, y_lo = na[1] + t0 * (pr[1] - na[1]), na[1] + t1 * (pr[1] - na[1])
-    c = np.nonzero((np.abs(v[:, 0]) < 2 * MM) & (v[:, 2] > 0.02) & (v[:, 1] <= y_hi) & (v[:, 1] >= y_lo))[0]
+    mid = (np.abs(v[:, 0]) < 2 * MM) & (v[:, 2] > 0.02)
+    # Dar bant (ör. uç üstü %80-90) uzun burunda orta hat vertex'leri arasına düşüp boş kalabiliyor (FEI 1: 38 mm
+    # burun). Boş merkez listesi tools.json'u, onunla dokuyu da yedeğe düşürüyordu: bant 1 mm'lik adımlarla genişler.
+    for pad in np.arange(0.0, 10.5, 1.0) * MM:
+        c = np.nonzero(mid & (v[:, 1] <= y_hi + pad) & (v[:, 1] >= y_lo - pad))[0]
+        if len(c):
+            break
     # her 1 mm y diliminde en ondeki (dis yuzey) vertex
     best: dict[int, int] = {}
     for i in c:
