@@ -380,7 +380,10 @@ async def photo_after(job_id: str, request: Request):
     if not NAME_RE.match(view or ""):
         raise HTTPException(400, "Geçersiz görüş adı.")
     import cv2  # sadece bu uçta gerekli
-    img = _State.photo_warp.warp(str(JOBS_DIR / job_id), view, values)
+    try:
+        img = _State.photo_warp.warp(str(JOBS_DIR / job_id), view, values)
+    except ValueError as e:  # görüş / kamera / fotoğraf yok: kullanıcıya okunur mesaj
+        raise HTTPException(400, str(e))
     ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 90])
     if not ok:
         raise HTTPException(500, "Görüntü kodlanamadı.")
