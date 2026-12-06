@@ -56,6 +56,14 @@ export function verifyTools(base, tools, toolsJson) {
         measured = (Math.abs(tmp[a] - tmp[b]) - Math.abs(base[a] - base[b])) * 1000;
         note = `${pair[0]}–${pair[1]}`;
       } else note = "referans çifti bulunamadı";
+    } else if (t.op === "offset") {
+      // en büyük kaymanın, %100'deki alana oranı (değer % cinsinden)
+      let m = 0, j = 0;
+      for (let q = 0; q < t.idx.length; q++) if (Math.abs(t.vec[q * 3]) > Math.abs(t.vec[j * 3])) j = q;
+      const i2 = t.idx[j] * 3;
+      m = Math.abs(t.vec[j * 3]);
+      measured = m > 1e-6 ? (Math.abs(tmp[i2] - base[i2]) * 1000 / m) * t.vec_scale : value;
+      note = m > 1e-6 ? `en büyük sapma ${m.toFixed(2)} mm` : "burun zaten düz";
     }
     const ok = measured != null && Math.abs(measured - value) <= 0.05 * (normUnit(t.unit) === "°" ? 2 : 1);
     return { id: t.id, label: t.label, unit: normUnit(t.unit), value, measured, ok, maxW: t.w[k], note };

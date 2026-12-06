@@ -51,6 +51,43 @@ def _preprocessor():
     return _pre
 
 
+# "90°" diye yüklenen ama yarı dönük fotoğraf: MediaPipe gerçek profilde yüz bulamaz (ekip fotoğrafları), yarı
+# profilde bulur (FEI "90°" setleri: MediaPipe yaw 36-56°). Böyle bir görüş profil noktalarıyla ve ±90° önseliyle
+# oturtulursa poz ~30° yanlış çıkar: siluet tutar ama yanak / şakak dokusu fotoğraftaki göz ve dudaktan örneklenir
+# ("hayalet göz"). Yüz bulunan ve |yaw| bu sınırın altında kalan "90°" görüş, 45°'ler gibi landmark'larla oturtulur.
+SEMI_PROFILE_MAX_YAW = 65.0
+
+
+def promote_semi_profiles(pr) -> list[str]:
+    """Yüzü bulunan yarı profil "90°" görüşlerine landmark ver (fit onları landmark görüşü sayar). Değişen adlar."""
+    from backend.preprocess import _GL2CV
+    pre = _preprocessor()
+    done = []
+    for n, vd in pr.views.items():
+        if not n.endswith("90") or vd.landmarks is not None:
+            continue
+        try:
+            H, W = vd.image.shape[:2]
+            res = pre.landmarker.detect(pre._mp.Image(image_format=pre._mp.ImageFormat.SRGB,
+                                                      data=np.ascontiguousarray(vd.image)))
+            if not res.face_landmarks:
+                continue
+            M = np.asarray(res.facial_transformation_matrixes[0], dtype=np.float64)
+            Rmp = M[:3, :3] / np.linalg.norm(M[:3, :3], axis=0)
+            yaw = float(np.degrees(np.arctan2(Rmp[2, 0], Rmp[0, 0])))
+            if abs(yaw) > SEMI_PROFILE_MAX_YAW or (yaw > 0) != (n == "right90"):   # yön tutmuyorsa dokunma
+                continue
+            vd.landmarks = np.array([(p.x * W, p.y * H, p.z * W) for p in res.face_landmarks[0]], dtype=np.float64)
+            vd.R_init = _GL2CV @ Rmp
+            vd.yaw = yaw
+            vd.pitch = float(np.degrees(np.arcsin(np.clip(-Rmp[1, 2], -1, 1))))
+            vd.blendshapes = {c.category_name: float(c.score) for c in res.face_blendshapes[0]}
+            done.append(f"{n} (yaw {yaw:.0f}°)")
+        except Exception as e:                               # noqa: BLE001  profil olarak kalsın
+            print(f"[pipeline] {n}: yarı profil kontrolü atlandı ({type(e).__name__}: {e})")
+    return done
+
+
 def save_full_res(pr, job_dir: Path) -> None:
     """views/<ad>_full.jpg: fotografin EXIF'e gore dondurulmus tam cozunurluklu hali (doku rengi buradan
     orneklenir; fit ve maskeler 1600 px'lik kopyada kalir). Yalniz kucultulmus gorusler icin; hata isi durdurmaz."""
@@ -139,6 +176,9 @@ def run(job_dir: str, images: dict[str, str], progress_cb) -> dict:
 
     # ---- 2) fit
     step("fit")
+    semi = promote_semi_profiles(pr)
+    if semi:
+        print(f"[pipeline] yarı profil, landmark ile oturtulacak: {', '.join(semi)}")
     res = None
     try:
         res = fit(pr.views)

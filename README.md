@@ -27,7 +27,7 @@ Marmara Bölgesi Yapay Zekâ Hackathonu (Pro Sicht), 5–6 Aralık 2026. Ekip: E
 | F18 | Yüklemeden düzenlenebilir modele geçen sürenin ekranda gösterilmesi | ✓ |
 | F19 | Telefona uyumlu arayüz; telefondan QR ile yükleme | ✓ |
 | F13 | Video kullanımı | <!-- TODO (Muhammet) --> |
-| F14 | 6 ek burun aracı | <!-- TODO (Eren) --> |
+| F14 | 6 ek burun aracı: burun kökü yüksekliği (±3 mm), burun uzunluğu (±5 mm, nasion–uç ekseni boyunca), delikler arası köprü görünürlüğü (±3 mm), kanat açıklığı (±2 mm), eğrilik düzeltme (%0–100, sırtı kişinin kendi orta hattına çeker), uç üstü çukurluğu (±2 mm). Hepsi ölçek doğrulamasında ✓ | ✓ |
 
 Ek özellikler:
 - **Kanıt modu:** Model, oturtma sırasında bulunan kamerayla orijinal fotoğrafın üstüne bindirilir. Kişiye özgülük gözle doğrulanabilir.
@@ -59,7 +59,13 @@ Model dosyaları lisans nedeniyle repoda yoktur. `assets/flame/` klasörüne ell
 | `flame2023_Open.pkl`, `FLAME_masks.pkl`, `mediapipe_landmark_embedding.npz` | https://flame.is.tue.mpg.de (kayıt gerekir) |
 | `face_landmarker.task`, `selfie_multiclass_256x256.tflite` | Google MediaPipe; indirme komutları `requirements.txt` içinde |
 
-Sonra tek seferlik ön hesaplamalar yapılır: <!-- TODO (Eren): uv.npz ve nose_refs.json üretim komutları -->
+Sonra tek seferlik ön hesaplamalar yapılır (birkaç saniye; sunucu eksikse açılışta hangi komutun gerektiğini yazar):
+
+```powershell
+python -m backend.uv          # assets/flame/uv.npz: UV açılımı + texel → (üçgen, barycentric) tablosu
+python -m backend.tools --refs   # assets/flame/nose_refs.json: burun referans noktaları (nasion, pronasale, ...)
+python -m backend.tools --test   # 12 aracın mm / derece doğruluğu ve yırtılma testi → out/debug/tool_<id>.png
+```
 
 ## Çalıştırma
 

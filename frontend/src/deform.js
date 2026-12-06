@@ -4,10 +4,12 @@
 //   translate: w · (value/1000) · axis
 //   rotate:    Rot(axis, w·value°)·(v0 − pivot) + pivot − v0
 //   scale_x:   (w · value / ref_width_mm) · (v0.x, 0, 0)
+//   offset:    (value / vec_scale) · vec / 1000      (vec: vertex başına önceden hesaplanmış alan, mm)
 
 export function prepareTools(toolsJson) {
   return toolsJson.tools.map((t) => {
     const out = { ...t, idx: Int32Array.from(t.idx), w: Float32Array.from(t.w) };
+    if (t.vec) out.vec = Float32Array.from(t.vec.flat());
     if (t.axis) {
       const [x, y, z] = t.axis;
       const n = Math.hypot(x, y, z) || 1;
@@ -51,6 +53,12 @@ export function applyTools(base, pos, tools, values) {
       for (let k = 0; k < n; k++) {
         const i = idx[k] * 3;
         pos[i] += w[k] * k0 * base[i];
+      }
+    } else if (t.op === "offset") {
+      const s = val / t.vec_scale / 1000, vec = t.vec;
+      for (let k = 0; k < n; k++) {
+        const i = idx[k] * 3, j = k * 3;
+        pos[i] += s * vec[j]; pos[i + 1] += s * vec[j + 1]; pos[i + 2] += s * vec[j + 2];
       }
     }
   }

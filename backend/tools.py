@@ -39,6 +39,27 @@ TOOL_SPECS = [
          centers=["alar_l", "alar_r"], r=(3, 10), view="bottom", ref_pair=("alar_l", "alar_r")),
     dict(id="dorsum_width", label="Sırt genişliği", unit="mm", min=-2, max=2, op="scale_x",
          centers=["dorsal_line"], r=(4, 10), view="front", ref_pair=("dorsum_l", "dorsum_r")),  # sirt boyunca, bogum yok
+    # ---- F14: 6 ek arac. Ek alanlar: rings (burun maskesi kac halka buyutulur), edge (mm: bolge sinirina dogru
+    # agirlik smoothstep ile 0'a iner, maske kenarinda basamak olmaz), fix (ad, mm: bu referanslarda agirlik 0).
+    dict(id="radix_height", label="Burun kökü yüksekliği", unit="mm", min=-3, max=3, op="translate", axis=[0, 0, 1],
+         centers=["nasion"], r=(3, 9), view="right90", rings=8, edge=5),
+    # Uc, nasion -> pronasale dogrultusunda kayar; nasion sabit, sirt boyunca dogrusala yakin gerilir.
+    dict(id="nasal_length", label="Burun uzunluğu", unit="mm", min=-5, max=5, op="translate", axis="nasion_pronasale",
+         centers=["pronasale"], r=(4, 30), view="right90", edge=6, fix=("nasion", 12)),
+    # Kolumella asagi (+) / yukari (-): profilde kanat kenari altinda gorunen kolumella miktari.
+    dict(id="columella_show", label="Delikler arası köprü görünürlüğü", unit="mm", min=-3, max=3, op="translate",
+         axis=[0, -1, 0], centers=["columella"], r=(2, 6), view="right90", edge=3,
+         fix=("alar_crease_l", 6), fix2=("alar_crease_r", 6)),
+    # Kanat lobulu disa (+) / ice (-) acilir; kanadin yanaga yapistigi cizgi (alar_crease) sabit.
+    dict(id="alar_flare", label="Kanat açıklığı", unit="mm", min=-2, max=2, op="scale_x",
+         centers=["alar_l", "alar_r"], r=(2, 6), view="bottom", ref_pair=("alar_l", "alar_r"),
+         fix=("alar_crease_l", 3), fix2=("alar_crease_r", 3)),
+    # %100: burun orta hatti (her 1 mm yukseklikte burun kesitinin ortasi) yuz orta hattina (x = 0) tasinir.
+    dict(id="straighten", label="Eğrilik düzeltme", unit="%", min=0, max=100, op="offset",
+         centers=["dorsal_full"], r=(8, 16), view="front", edge=4),
+    # + : uc ustu cukuru derinlesir (supratip break), - : dolar.
+    dict(id="supratip", label="Uç üstü çukurluğu", unit="mm", min=-2, max=2, op="translate", axis=[0, 0, -1],
+         centers=["supratip"], r=(2, 5), view="right90", fix=("pronasale", 4)),
 ]
 
 
@@ -197,13 +218,27 @@ def dorsal_line(v: np.ndarray, refs: dict[str, int], t0: float = 0.30, t1: float
     return sorted(best.values())
 
 
+def _centers(v: np.ndarray, refs: dict[str, int], name: str) -> list[int]:
+    if name == "dorsal_line":
+        return dorsal_line(v, refs)
+    if name == "dorsal_full":                            # nasion'dan uca tum sirt
+        return dorsal_line(v, refs, 0.05, 1.0)
+    if name == "supratip":                               # uctan hemen once, sirtin son %15'i
+        return dorsal_line(v, refs, 0.80, 0.90)
+    return [refs[name]]
+
+
 def tool_weights(v: np.ndarray, f: np.ndarray, masks: dict, refs: dict[str, int]) -> dict[str, tuple[np.ndarray, float]]:
     """Arac basina FLAME vertex agirliklari ve maske disinda kesilen en buyuk agirlik (basamak teshisi)."""
     graph = edge_graph(v, f)
-    region = dilate(masks["nose"], graph, rings=3)
+    regions = {}
     out = {}
     for spec in TOOL_SPECS:
-        centers = [i for c in spec["centers"] for i in (dorsal_line(v, refs) if c == "dorsal_line" else [refs[c]])]
+        rings = spec.get("rings", 3)
+        if rings not in regions:
+            regions[rings] = dilate(masks["nose"], graph, rings=rings)
+        region = regions[rings]
+        centers = [i for c in spec["centers"] for i in _centers(v, refs, c)]
         r_in, r_out = spec["r"][0] * MM, spec["r"][1] * MM
         d = dijkstra(graph, indices=centers, limit=4 * r_out).min(0)   # simetrik: merkezlerin minimumu
         if "ref_pair" in spec:
@@ -212,6 +247,14 @@ def tool_weights(v: np.ndarray, f: np.ndarray, masks: dict, refs: dict[str, int]
             grow = max(0.0, d_ref + 0.5 * MM - r_in)
             r_in, r_out = r_in + grow, r_out + grow
         w = 1.0 - smoothstep(r_in, r_out, d)
+        if spec.get("edge"):                             # bolge sinirina dogru yumusak sifir (basamak yok)
+            d_out = dijkstra(graph, indices=np.nonzero(~region)[0], limit=2 * spec["edge"] * MM).min(0)
+            w = w * smoothstep(0.0, spec["edge"] * MM, d_out)
+        for key in ("fix", "fix2"):                       # sabit referans: agirlik orada 0, cevresinde yumusak
+            if key in spec:
+                name, mm = spec[key]
+                d_fix = dijkstra(graph, indices=[refs[name]], limit=2 * mm * MM).min(0)
+                w = w * smoothstep(0.0, mm * MM, d_fix)
         cut = float(w[~region].max(initial=0.0))
         w[~region] = 0.0
         out[spec["id"]] = (w, cut)
@@ -228,8 +271,39 @@ def build(v: np.ndarray, f: np.ndarray, masks: dict, refs: dict[str, int], flame
         sel = np.nonzero(w_g > 1e-4)[0]
         tool = {k: spec[k] for k in ("id", "label", "unit", "min", "max", "op", "view")}
         tool.update(step=0.1 if spec["unit"] == "mm" else 0.5, default=0)
+        if spec["unit"] == "%":
+            tool["step"] = 1
         if spec["op"] in ("translate", "rotate"):
             tool["axis"] = spec["axis"]
+            if spec["axis"] == "nasion_pronasale":         # kisiye ozgu burun ekseni (yalniz y-z duzleminde)
+                a = v[refs["pronasale"]] - v[refs["nasion"]]
+                a[0] = 0.0
+                tool["axis"] = np.round(a / np.linalg.norm(a), 6).tolist()
+        if spec["op"] == "offset":
+            # Yer degistirme alani (mm, deger = max iken): her 1 mm y diliminde burun kesitinin orta noktasinin x'i
+            # (dis yuzey: dilimde en ondeki 4 mm), y boyunca yumusatilir; vertex -x_orta * w kadar kayar.
+            nose = masks["nose"]
+            front = nose[v[nose, 2] > v[refs["pronasale"], 2] - 25 * MM]
+            yb = np.floor(v[front, 1] / MM).astype(int)
+            ys = np.arange(yb.min(), yb.max() + 1)
+            mid = np.full(len(ys), np.nan)
+            for k, yy in enumerate(ys):
+                c = front[yb == yy]
+                if len(c) >= 4:
+                    c = c[v[c, 2] > v[c, 2].max() - 4 * MM]
+                    mid[k] = 0.5 * (v[c, 0].min() + v[c, 0].max())
+            ok = np.isfinite(mid)
+            mid = np.interp(ys, ys[ok], mid[ok]) if ok.any() else np.zeros(len(ys))
+            mid = np.convolve(np.pad(mid, 3, mode="edge"), np.ones(7) / 7, mode="valid")    # 7 mm hareketli ortalama
+            yv = np.clip(np.floor(v[:, 1] / MM).astype(int) - ys[0], 0, len(ys) - 1)
+            vec = np.zeros((len(v), 3))
+            vec[:, 0] = -mid[yv] * w / MM                     # mm
+            vg = vec[flame_index]
+            sel = np.nonzero(np.abs(vg[:, 0]) > 1e-4)[0]
+            if not len(sel):                               # simetrik burun: arac bir sey yapmaz, idx bos kalmasin
+                sel = np.nonzero(w_g > 1e-4)[0]
+            tool["vec_scale"] = spec["max"]
+            tool["vec"] = np.round(vg[sel], 4).tolist()
         if spec["op"] == "rotate":
             tool["pivot"] = v[refs[spec["pivot"]]].round(6).tolist()
         if spec["op"] == "scale_x":
@@ -241,6 +315,8 @@ def build(v: np.ndarray, f: np.ndarray, masks: dict, refs: dict[str, int], flame
             tool["ref_width_mm"] = round(abs(w[ia] * v[ia, 0] - w[ib] * v[ib, 0]) / MM, 4)
         tool["idx"] = sel.tolist()
         tool["w"] = np.round(w_g[sel], 4).tolist()
+        if spec["op"] == "offset":
+            tool["max_offset_mm"] = round(float(np.abs(np.asarray(tool["vec"])[:, 0]).max(initial=0.0)), 3)
         out.append(tool)
     return out
 
@@ -274,6 +350,8 @@ def apply_tools(verts: np.ndarray, tools: list[dict], values: dict[str, float]) 
         elif t["op"] == "scale_x":
             d = np.zeros_like(p)
             d[:, 0] = w[:, 0] * (val / t["ref_width_mm"]) * p[:, 0]
+        elif t["op"] == "offset":                          # onceden hesaplanmis alan (mm, deger = vec_scale iken)
+            d = (val / t["vec_scale"]) * np.asarray(t["vec"], np.float64) * MM
         else:
             raise ValueError(f"bilinmeyen op: {t['op']}")
         out[idx] += d
@@ -531,6 +609,10 @@ def run_tests(verts: np.ndarray, faces_g: np.ndarray, tj: dict, flame_faces: np.
                 a0 = np.degrees(np.arctan2(verts[full, 1] - p[1], verts[full, 2] - p[2]))
                 a1 = np.degrees(np.arctan2(out[full, 1] - p[1], out[full, 2] - p[2]))
                 acc, tol, unit = np.abs((a1 - a0) - val).max(), 0.1, "°"
+            elif t["op"] == "offset":
+                # deger = vec_scale iken en buyuk kayma max_offset_mm; ara degerde dogrusal
+                got = np.abs(out[idx, 0] - verts[idx, 0]).max(initial=0.0) / MM
+                acc, tol, unit = abs(got - abs(val) / t["vec_scale"] * t["max_offset_mm"]), 0.01, "mm"
             else:
                 a, b = t["ref_pair"]
                 dw = (abs(out[rv[a], 0] - out[rv[b], 0]) - abs(verts[rv[a], 0] - verts[rv[b], 0])) / MM

@@ -21,7 +21,9 @@ from __future__ import annotations
 
 import argparse
 import functools
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import cv2
@@ -665,6 +667,7 @@ def mirror_fill(tex: np.ndarray, uvd: dict, scene, verts: np.ndarray, rr: np.nda
     return out, wf
 
 
+VIEW_THREADS = 5     # bake_views / add_detail gorus dongusu is parcacigi sayisi (numpy, cv2, open3d GIL birakir)
 ALIGN_VIEWS = True    # yan gorusleri on goruse doku uzayinda optik akisla hizala (fit hatasi: cift kenar / bulaniklik)
 ALIGN_W = 0.05        # iki gorusun de bu agirligin ustunde gordugu yuz texel'leri akisa girer
 ALIGN_HP = 8.0        # texel (2048): akis girdisi yuksek gecirgen (isik / pozlama farki akisi bozmasin)
@@ -912,7 +915,10 @@ def bake_views(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict
     wsum = np.zeros(len(P))
     info = {"coverage": {}, "weights": {}, "agreement": {}, "view_factor": {}}
     per_view = []
-    for v in views:
+    ray_lock = threading.Lock()
+
+    def one_view(v: dict) -> dict:
+        """Tek gorusun agirligi ve rengi (gorusler birbirinden bagimsiz: is parcaciklarinda kosar)."""
         R, t, K = np.asarray(v["R"], np.float64), np.asarray(v["t"], np.float64), np.asarray(v["K"], np.float64)
         C = -R.T @ t
         xc = P @ R.T + t
@@ -929,7 +935,8 @@ def bake_views(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict
         # gorunurluk
         idx = np.nonzero(cand)[0]
         rays = np.concatenate([np.broadcast_to(C, (len(idx), 3)), -d[idx]], 1).astype(np.float32)
-        hit = scene.cast_rays(o3d.core.Tensor(rays))["t_hit"].numpy()
+        with ray_lock:
+                hit = scene.cast_rays(o3d.core.Tensor(rays))["t_hit"].numpy()
         vis = np.zeros(len(P), bool)
         vis[idx] = np.abs(hit - dist[idx]) < VIS_TOL
         m = render.sample_bilinear(soft_mask(v["mask"]), u, y)
@@ -958,11 +965,9 @@ def bake_views(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict
         geo[(basal_t > 0.5) & (cos < BASAL_COS)] = 0.0           # burun tabaninda suner egik ornek yok
         if "90" in str(v["name"]):
             geo *= profile_w
-        if generic:
-            hacc += geo * render.sample_bilinear((v["seg"] == SEG_HAIR).astype(np.float32), u, y)
-            hsum += geo
+        hair_s = render.sample_bilinear((v["seg"] == SEG_HAIR).astype(np.float32), u, y) if generic else None
         w = geo * m
-        info["agreement"][v["name"]] = view_agreement(geo, face_t, v["mask"], u, y)
+        agree = view_agreement(geo, face_t, v["mask"], u, y)
         sel = w > 1e-4
         img_c = v.get("image_hr")
         if img_c is not None:                                    # renk tam cozunurluklu fotograftan (agirlik ve
@@ -970,10 +975,20 @@ def bake_views(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict
             col = render.sample_bilinear(img_c, u[sel] * s_hr, y[sel] * s_hr)
         else:
             col = render.sample_bilinear(v["image"], u[sel], y[sel])
-        per_view.append((v["name"], sel, w[sel], col, None if ts is None else ts[sel]))
+        return {"pv": (v["name"], sel, w[sel], col, None if ts is None else ts[sel]), "geo": geo, "hair": hair_s,
+                "agree": agree, "w": w if debug else None}
+
+    with ThreadPoolExecutor(max_workers=max(1, min(len(views), VIEW_THREADS))) as ex:
+        results = list(ex.map(one_view, views))
+    for v, r in zip(views, results):                               # sirali birikim (sonuc is sirasindan bagimsiz)
+        per_view.append(r["pv"])
+        info["agreement"][v["name"]] = r["agree"]
+        if generic:
+            hacc += r["geo"] * r["hair"]
+            hsum += r["geo"]
         if debug:
             wm = np.zeros((S, S), np.float32)
-            wm[rr, cc] = w
+            wm[rr, cc] = r["w"]
             info["weights"][v["name"]] = wm
     flows = {}
     if ALIGN_VIEWS:
@@ -1203,11 +1218,12 @@ def add_detail(tex: np.ndarray, info: dict, verts: np.ndarray, faces: np.ndarray
     wmax = np.max(np.stack([w for _, w in ws]), axis=0)
     acc = np.zeros((len(P), 3), np.float32)
     ssum = np.zeros(len(P), np.float32)
-    for v, w in ws:
+    def one_view(item):
+        v, w = item
         s = np.where(w > 1e-4, (w / np.maximum(wmax, 1e-12)) ** HI_POW, 0.0).astype(np.float32)
         sel = np.flatnonzero(s > 1e-3)
         if not len(sel):
-            continue
+            return None
         R, t, K = (np.asarray(v[k], np.float32) for k in ("R", "t", "K"))
         Ps = P[sel]
         fl = d.get("flow", {}).get(v["name"])
@@ -1221,8 +1237,14 @@ def add_detail(tex: np.ndarray, info: dict, verts: np.ndarray, faces: np.ndarray
         img = v.get("image_hr")
         sc = 1.0 if img is None else img.shape[1] / v["image"].shape[1]
         col = render.sample_bilinear(v["image"] if img is None else img, u * sc, y * sc)
-        acc[sel] += s[sel, None] * col
-        ssum[sel] += s[sel]
+        return sel, s[sel], col
+
+    with ThreadPoolExecutor(max_workers=max(1, min(len(ws), VIEW_THREADS))) as ex:
+        for r in ex.map(one_view, ws):
+            if r is not None:
+                sel, s_, col = r
+                acc[sel] += s_[:, None] * col
+                ssum[sel] += s_
     ok = ssum > 1e-6
     base = cv2.resize(tex.astype(np.float32), (S, S), interpolation=cv2.INTER_LINEAR)
     hi = base.copy()

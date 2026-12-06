@@ -14,6 +14,7 @@ export function fmtValue(v, unit) {
   const sign = v > 0 ? "+" : v < 0 ? "−" : "";
   const num = nf0.format(Math.abs(v));
   if (u === "°") return `${sign}${num}°`;
+  if (u === "%") return `${sign}%${num}`;
   return u ? `${sign}${num} ${u}` : `${sign}${num}`;
 }
 
