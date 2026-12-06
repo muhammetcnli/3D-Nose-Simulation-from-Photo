@@ -36,7 +36,13 @@ export class ToolPanel {
       const span = t.max - t.min || 1;
       input.style.setProperty("--z", String((0 - t.min) / span));
       // Kaydırıcı kamerayı oynatmaz: kullanıcının yakınlaştırdığı kadraj korunur.
-      const focusTool = () => this.setActive(t.id);
+      // F7 araca göre görünüm: başka bir araca geçince kamera o aracın açısına döner; kullanıcı yakınlaştırmışsa,
+      // aynı araçla devam ediyorsa ya da fotoğraf modundaysa kamera oynamaz (seçtiği kadraj korunur).
+      const focusTool = () => {
+        const changed = this.activeId !== t.id;
+        this.setActive(t.id);
+        if (changed && t.view && this.viewer.wantsToolView?.()) this.viewer.goTo(t.view);
+      };
       input.addEventListener("pointerdown", focusTool);
       input.addEventListener("focus", focusTool);
       input.addEventListener("input", () => {
@@ -66,6 +72,7 @@ export class ToolPanel {
   }
 
   setActive(id) {
+    this.activeId = id;
     for (const [tid, r] of Object.entries(this.rows)) r.row.classList.toggle("active", tid === id);
   }
 

@@ -268,6 +268,13 @@ export class Viewer {
     this.controls.enabled = mode !== "proof";   // kanıt modunda kamera fotoğrafın kamerasıdır
   }
   setCurtain(x) { this.curtain = Math.min(1, Math.max(0, x)); }
+  // Araca göre görünüm uygun mu: fotoğraf modunda değil ve kullanıcı yakınlaştırmamış (varsayılan uzaklığın %85'i)
+  wantsToolView() {
+    if (this.mode === "proof") return false;
+    const d = this.camera.position.distanceTo(this.controls.target);
+    return d >= 0.85 * this.animator.defaultDistance;
+  }
+
   goTo(viewId, ms = 400) {
     if (this.controls.autoRotate) { this.controls.autoRotate = false; this.onTurntableStop?.(); }
     this.animator.goTo(viewId, ms);
