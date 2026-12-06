@@ -1,3 +1,4 @@
+import { checkPhoto } from "./api.js";
 // F1 + F2 (istemci tarafı): etiketli yükleme alanları, sürükle-bırak, önizleme, anlaşılır uyarılar.
 export const SLOTS = [
   { id: "front", title: "Ön", short: "Ön", required: true, angle: 0, hint: "Yüz kameraya dönük, nötr ifade." },
@@ -36,35 +37,73 @@ export function guessSlot(name) {
 const MAX_PHOTO_MB = 60, MAX_VIDEO_MB = 200;
 const PHOTO_RE = /\.(jpe?g|png|heic|heif|webp)$/i, VIDEO_RE = /\.(mp4|mov|m4v|webm)$/i;
 
-// Üstten bakış: kamera altta. Kişinin sağı izleyicinin solundadır;
-// "sağa dön" → burun izleyicinin soluna döner.
+// Poz çizimleri: fotoğrafta görünecek pozun sade 2B portresi. Kişinin sağı izleyicinin solundadır: "sağa dön"
+// pozlarında yüz izleyicinin SOLUNA bakar (right90.jpg ile aynı yön). Sol pozlar sağların aynası.
+const SHOULDERS = `<path class="shirt" d="M12 80 C13 67 25 62 40 62 C55 62 67 67 68 80 Z"/>`;
+const svg = (body, flip = false) => `<svg viewBox="0 0 80 80" class="pose" aria-hidden="true">
+  <g${flip ? ' transform="translate(80 0) scale(-1 1)"' : ""}>${SHOULDERS}${body}</g></svg>`;
+
+// Ön: karşıdan
+const FRONT = `
+  <path class="skin" d="M34 50 L34 63 L46 63 L46 50 Z"/>
+  <ellipse class="skin" cx="25.6" cy="36" rx="2.6" ry="4.6"/><ellipse class="skin" cx="54.4" cy="36" rx="2.6" ry="4.6"/>
+  <ellipse class="skin" cx="40" cy="35" rx="14" ry="17.5"/>
+  <path class="hair" d="M25.8 33 C24.5 19 33 13.5 40 13.5 C47 13.5 55.5 19 54.2 33 C52.5 25.5 47.5 22.5 40 22.5 C32.5 22.5 27.5 25.5 25.8 33 Z"/>
+  <path class="feat" d="M32.5 30.6 Q35 29.4 37.5 30.6 M42.5 30.6 Q45 29.4 47.5 30.6"/>
+  <circle class="eye" cx="35" cy="34.2" r="1.25"/><circle class="eye" cx="45" cy="34.2" r="1.25"/>
+  <path class="feat" d="M40 35.5 L38.4 41.6 Q40 42.6 41.6 41.6"/>
+  <path class="feat" d="M36.2 46 Q40 48 43.8 46"/>`;
+
+// Üç çeyrek: yüz izleyicinin soluna dönük (sağ 45°)
+const THREE_Q = `
+  <path class="skin" d="M35 50 L35 63 L48 63 L48 49 Z"/>
+  <path class="skin" d="M33 18.5 C40 15.5 51 16.5 54.5 26 C56.5 32 55.5 41 51.5 47 C48.5 51 43 53.2 38 52.8
+    C33.5 52.4 30 49.5 28.6 46 C27.8 44 27.9 42.6 28.2 41.6 L25.6 40.4 C24.8 39.9 24.9 39.1 25.4 38.6
+    L28.4 33.5 C27.9 29 28.6 22 33 18.5 Z"/>
+  <path class="hair" d="M27.4 30.5 C27 18.5 35 13.8 42.5 14 C51 14.3 57 20.5 56 30 C55.6 33 54.8 35 54 36.5
+    L53 33 C51.4 27 46.8 23.4 40.4 23 C34 22.6 29.6 25.5 27.4 30.5 Z"/>
+  <ellipse class="skin" cx="51.2" cy="37.4" rx="2.8" ry="4.8"/><path class="feat" d="M50.6 35.4 Q52.2 37.2 50.8 39.4"/>
+  <path class="feat" d="M30 30.8 Q32 29.8 34 30.6 M38.6 30.4 Q41.2 29.4 43.8 30.6"/>
+  <circle class="eye" cx="32.4" cy="34.4" r="1.1"/><circle class="eye" cx="41.4" cy="34.4" r="1.25"/>
+  <path class="feat" d="M34.6 35.6 L30 40.6 Q31.6 42 34 41.4"/>
+  <path class="feat" d="M31.6 46.2 Q34.6 47.8 38.2 46.4"/>`;
+
+// Profil: yüz izleyicinin soluna (sağ 90°)
+const PROFILE = `
+  <path class="skin" d="M37 49 L37 63 L50 63 L50.5 47 Z"/>
+  <path class="skin" d="M31.5 19.5 C35 15 43.5 13 50 15 C56.5 17.5 59.5 25.5 58.6 34 C57.8 41.5 53.8 46.5 48 49.6
+    L44.5 51.6 C40.5 53.2 35 53.4 31.6 51.6 C30 50.6 29.2 49.2 29.4 47.8 L28.6 47.2 C28.1 46.4 28.4 45.6 28.8 45
+    L28.2 44.2 C27.7 43.4 28.1 42.4 28.9 41.9 L26.8 41.1 C25.2 40.5 24.6 39.4 25.2 38.4 L28.4 31.6
+    C28.6 29.4 28.9 27.2 29.2 25.2 C29.6 23 30.3 21.1 31.5 19.5 Z"/>
+  <path class="hair" d="M29.4 25.6 C29.2 16.5 38.5 12 47.5 13 C56 14 61 22 60.4 31 C60.2 34.5 59.4 37.5 58.2 40
+    L55.6 35 C54 29 48 24.6 40.6 23.6 C35.6 23 31.6 24 29.4 25.6 Z"/>
+  <ellipse class="skin" cx="47" cy="36" rx="3.4" ry="5.2"/><path class="feat" d="M46.2 33.6 Q48.4 35.8 46.4 38.4"/>
+  <path class="feat" d="M29.8 30.2 Q32.2 29.4 34.6 30.2"/>
+  <path class="feat" d="M30.6 33.6 Q32 32.7 33.4 33.6"/><circle class="eye" cx="32" cy="34" r="0.9"/>
+  <path class="feat" d="M28.6 46.2 L31.6 46.4"/>`;
+
+// Alttan: çene kalkık, burun delikleri görünür; kamera aşağıda, yukarı bakıyor
+const BASAL = `
+  <path class="skin" d="M33.5 51 L33.5 63 L46.5 63 L46.5 51 Z"/>
+  <ellipse class="skin" cx="25.8" cy="31" rx="2.4" ry="4.2"/><ellipse class="skin" cx="54.2" cy="31" rx="2.4" ry="4.2"/>
+  <ellipse class="skin" cx="40" cy="33" rx="14" ry="17.5"/>
+  <path class="hair" d="M26.2 27 C25.6 17 33.5 14.6 40 14.6 C46.5 14.6 54.4 17 53.8 27 C51.8 22.8 47 21 40 21 C33 21 28.2 22.8 26.2 27 Z"/>
+  <path class="feat" d="M33 25.4 Q35.2 24.6 37.4 25.4 M42.6 25.4 Q44.8 24.6 47 25.4"/>
+  <circle class="eye" cx="35.2" cy="28" r="1.1"/><circle class="eye" cx="44.8" cy="28" r="1.1"/>
+  <path class="feat" d="M36.4 37.4 Q40 34.4 43.6 37.4"/>
+  <ellipse class="eye" cx="38.4" cy="38.4" rx="1.05" ry="0.65"/><ellipse class="eye" cx="41.6" cy="38.4" rx="1.05" ry="0.65"/>
+  <path class="feat" d="M36 43.6 Q40 45.2 44 43.6"/>`;
+const BASAL_CAM = `<path class="arrow" d="M64 70 L64 52"/><polygon class="tip" points="64,47 60,54 68,54"/>
+  <rect class="cam" x="57" y="70" width="14" height="8" rx="2"/><circle class="lens" cx="64" cy="74" r="2.1"/>`;
+const VIDEO_ARROW = `<path class="arrow" d="M14 30 A27 22 0 0 1 66 30"/><polygon class="tip" points="68,24 70,33 61.5,30.5"/>`;
+
 function poseIcon(angle) {
-  const a = (angle * Math.PI) / 180;
-  const dx = -Math.sin(a), dy = Math.cos(a);
-  const cx = 32, cy = 26, R = 13;
-  const tip = [cx + dx * (R + 7), cy + dy * (R + 7)];
-  const px = -dy, py = dx;
-  const b1 = [cx + dx * (R - 1) + px * 4, cy + dy * (R - 1) + py * 4];
-  const b2 = [cx + dx * (R - 1) - px * 4, cy + dy * (R - 1) - py * 4];
-  const ear1 = [cx + px * R, cy + py * R], ear2 = [cx - px * R, cy - py * R];
-  return `<svg viewBox="0 0 64 64" class="pose" aria-hidden="true">
-    <circle cx="${cx}" cy="${cy}" r="${R}" class="head"/>
-    <circle cx="${ear1[0]}" cy="${ear1[1]}" r="2.6" class="head"/>
-    <circle cx="${ear2[0]}" cy="${ear2[1]}" r="2.6" class="head"/>
-    <polygon points="${tip} ${b1} ${b2}" class="nose"/>
-    <rect x="25" y="53" width="14" height="8" rx="2" class="cam"/><circle cx="32" cy="57" r="2.2" class="lens"/>
-  </svg>`;
+  if (angle === 0) return svg(FRONT);
+  const body = Math.abs(angle) >= 80 ? PROFILE : THREE_Q;
+  return svg(body, angle < 0);     // sol pozlar: ayna (yüz izleyicinin sağına)
 }
-// Yandan bakış: kamera çenenin altında, yukarı (burun altına) bakıyor.
-const basalIcon = `<svg viewBox="0 0 64 64" class="pose" aria-hidden="true">
-  <circle cx="28" cy="24" r="13" class="head"/>
-  <polygon points="41,21 48,29 40,30" class="nose"/>
-  <path d="M41 49 L45 35" class="arrow"/>
-  <g transform="rotate(-25 40 55)"><rect x="33" y="51" width="14" height="8" rx="2" class="cam"/><circle cx="40" cy="55" r="2.2" class="lens"/></g></svg>`;
-const videoIcon = `<svg viewBox="0 0 64 64" class="pose" aria-hidden="true">
-  <circle cx="32" cy="28" r="13" class="head"/>
-  <path d="M12 28 A20 20 0 0 1 52 28" class="arrow"/><polygon points="52,22 56,30 48,30" class="nose"/>
-  <rect x="25" y="53" width="14" height="8" rx="2" class="cam"/><circle cx="32" cy="57" r="2.2" class="lens"/></svg>`;
+const basalIcon = `<svg viewBox="0 0 80 80" class="pose" aria-hidden="true">${SHOULDERS}${BASAL}${BASAL_CAM}</svg>`;
+const videoIcon = svg(FRONT + VIDEO_ARROW);
 
 export class Uploader {
   constructor({ requiredEl, optionalEl, submitBtn, hintEl, errorsEl, onSubmit }) {
@@ -91,6 +130,7 @@ export class Uploader {
         <div class="drop-full hidden"><img alt="${s.title} önizleme"/><div class="file-name"></div>
           <button type="button" class="remove" title="Kaldır" aria-label="Kaldır">✕</button></div>
       </div>
+      <div class="slot-checks hidden" aria-live="polite"></div>
       <p class="slot-hint">${s.hint}</p>
       <p class="slot-error hidden"></p>
       <input type="file" hidden accept="${s.video ? "video/*,.mov,.mp4" : "image/*,.heic,.heif"}"/>`;
@@ -144,11 +184,30 @@ export class Uploader {
     }
     el.classList.add("filled");
     this.refresh();
+    if (!s.video) this.runCheck(s.id, file);
+  }
+
+  // Sunucuda ön kontrol: rozetler (✓ / ⚠) ve pipeline'ın vereceği uyarıların aynısı. Engellemez, yalnız bilgi.
+  async runCheck(id, file) {
+    const box = this.els[id].querySelector(".slot-checks");
+    this.checkAbort?.[id]?.abort();
+    (this.checkAbort ||= {})[id] = new AbortController();
+    box.innerHTML = `<span class="chk wait">Kontrol ediliyor…</span>`;
+    box.classList.remove("hidden");
+    const r = await checkPhoto(id, file, this.checkAbort[id].signal);
+    if (this.files[id] !== file) return;                 // bu arada değişti / kaldırıldı
+    if (!r) { box.classList.add("hidden"); box.innerHTML = ""; return; }
+    const esc = (t) => String(t).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]);
+    box.innerHTML = r.checks.map((c) => `<span class="chk ${c.ok ? "ok" : "bad"}">${c.ok ? "✓" : "⚠"} ${esc(c.label)}</span>`).join("")
+      + (r.warnings.length ? `<ul class="chk-warn">${r.warnings.map((w) => `<li>${esc(w.replace(/^[^:]+ fotoğraf(ta|)\s*/, (m) => m))}</li>`).join("")}</ul>` : "");
   }
 
   clearFile(id) {
     delete this.files[id];
+    this.checkAbort?.[id]?.abort();
     const el = this.els[id];
+    el.querySelector(".slot-checks").classList.add("hidden");
+    el.querySelector(".slot-checks").innerHTML = "";
     el.querySelector(".drop-empty").classList.remove("hidden");
     el.querySelector(".drop-full").classList.add("hidden");
     el.classList.remove("filled");

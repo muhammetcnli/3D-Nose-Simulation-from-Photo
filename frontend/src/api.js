@@ -42,3 +42,18 @@ export async function getModel(id) {
     report: reportRes.ok ? await reportRes.json() : {},
   };
 }
+
+// Yükleme ekranı ön kontrolü (yüz, açı, netlik). Hata ya da gerçek pipeline yoksa null: yüklemeyi asla engellemez.
+export async function checkPhoto(slot, file, signal) {
+  const fd = new FormData();
+  fd.append("slot", slot);
+  fd.append("file", file, file.name);
+  try {
+    const res = await fetch("/api/check_photo", { method: "POST", body: fd, signal });
+    if (!res.ok) return null;
+    const body = await res.json();
+    return body?.available ? body : null;
+  } catch {
+    return null;
+  }
+}

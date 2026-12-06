@@ -14,12 +14,13 @@ import { verifyTools } from "./verify.js";
 import { showPhoneDialog, JobWatcher, isTouchDevice } from "./phone.js";
 import { buildPafta, downloadPafta, printPafta } from "./pafta.js";
 import { ProofController } from "./proof.js";
-import { fmtNumber, fmtValue, fmtSeconds } from "./format.js";
+import { fmtNumber, fmtValue, fmtSeconds, normUnit } from "./format.js";
 
 const $ = (id) => document.getElementById(id);
 const screens = ["screen-upload", "screen-progress", "screen-viewer"];
 function show(id) {
   for (const s of screens) $(s).classList.toggle("hidden", s !== id);
+  document.body.dataset.screen = id;
   $("btn-new").classList.toggle("hidden", id === "screen-upload");
 }
 
@@ -121,22 +122,17 @@ async function pollHealth() {
   let h;
   try { h = await (await fetch("/api/health", { cache: "no-store" })).json(); }
   catch { setTimeout(pollHealth, 3000); return; }
-  const box = $("sys-status");
-  let cls = "", msg = "";
-  if (h.mock) {
-    cls = "error";
-    msg = "⚠ SAHTE PIPELINE çalışıyor: gerçek model üretilmez. " +
-      (h.missing_assets?.length ? `Eksik dosyalar: ${h.missing_assets.join(", ")}.` : "Sunucu NOSE_MOCK=1 ile başlatılmış.");
-  } else if (h.warm === "running") {
-    cls = "info"; msg = "Sistem ısınıyor… İlk model, ısınma bitince hızlı başlar.";
-  } else if (h.warm === "ready") {
-    cls = "ok"; msg = `✓ Sistem hazır (ısınma ${String(h.warm_s).replace(".", ",")} sn).`;
-  } else if (h.warm === "failed") {
-    cls = "warn"; msg = "Isınma başarısız oldu; ilk model yavaş olabilir. Sunucu loguna bakın.";
-  }
-  box.className = `msg-box ${cls}`;
-  box.textContent = msg;
-  box.classList.toggle("hidden", !msg);
+  // Sahte pipeline kritik: büyük şerit. Isınma durumu yalnız üst çubukta küçük nokta (geliştirici bilgisi).
+  const box = $("sys-status"), dot = $("sys-dot");
+  box.className = "msg-box error";
+  box.textContent = h.mock ? "⚠ SAHTE PIPELINE çalışıyor: gerçek model üretilmez. " +
+    (h.missing_assets?.length ? `Eksik dosyalar: ${h.missing_assets.join(", ")}.` : "Sunucu NOSE_MOCK=1 ile başlatılmış.") : "";
+  box.classList.toggle("hidden", !h.mock);
+  const st = h.mock ? null : h.warm === "running" || h.warm === "idle" ? ["warming", "Hazırlanıyor…", "Modeller belleğe yükleniyor"]
+    : h.warm === "ready" ? ["", "Hazır", `Isınma ${String(h.warm_s).replace(".", ",")} sn`]
+    : h.warm === "failed" ? ["failed", "Hazır", "Isınma başarısız oldu; ilk model biraz yavaş olabilir"] : null;
+  dot.classList.toggle("hidden", !st);
+  if (st) { dot.className = `sys-dot ${st[0]}`; dot.textContent = st[1]; dot.title = st[2]; }
   if (!h.mock && (h.warm === "running" || h.warm === "idle")) setTimeout(pollHealth, 2000);
 }
 pollHealth();
@@ -190,15 +186,30 @@ async function openModel(jobId, job, t0) {
   refreshButtons();
 }
 
+// Rozet: süre + doğruluk (benzerliğin kanıtı). Profil siluet sapması varsa o, yoksa ortalama izdüşüm hatası.
+function accuracyText(report) {
+  const a = report?.accuracy || {};
+  if (a.silhouette_err_mm != null) return [`Profil sapması ${fmtNumber(a.silhouette_err_mm, 2)} mm`,
+    "Burun profilinin yan fotoğraflardaki siluetten ortalama uzaklığı (nasion → burun altı)"];
+  if (a.reproj_px_mean != null) return [`İzdüşüm hatası ${fmtNumber(a.reproj_px_mean, 1)} px`,
+    "Yüz noktalarının fotoğraflardaki yerlerinden ortalama uzaklığı"];
+  return null;
+}
+function sourcesText(report) {
+  const photos = (report?.views || []).filter((v) => !String(v.name).startsWith("video")).length;
+  const vid = (report?.video?.selected || []).length;
+  return photos ? `${photos} fotoğraf${vid ? ` + video (${vid} kare)` : ""}` : null;
+}
+
 function renderInfo(job, info, totalS) {
   const badge = $("timer-badge");
-  if (totalS != null) {
-    badge.textContent = `Model ${fmtSeconds(totalS)}'de hazır`;
-    badge.classList.remove("hidden");
-  } else if (job?.elapsed_s) {   // sayfa yenilendi: yükleme anı bilinmiyor, sunucunun ölçtüğü süre
-    badge.textContent = `Sunucuda ${fmtSeconds(job.elapsed_s)}'de üretildi`;
-    badge.classList.remove("hidden");
-  } else badge.classList.add("hidden");
+  const time = totalS != null ? `Model ${fmtSeconds(totalS)}'de hazır`
+    : job?.elapsed_s ? `Sunucuda ${fmtSeconds(job.elapsed_s)}'de üretildi` : null;   // yenilendi: sunucu süresi
+  const acc = accuracyText(state.report), src = sourcesText(state.report);
+  const parts = [time && `<span>${time}</span>`, acc && `<span class="acc" title="${acc[1]}">${acc[0]}</span>`,
+    src && `<span class="src">${src}</span>`].filter(Boolean);
+  badge.innerHTML = parts.join("");
+  badge.classList.toggle("hidden", parts.length === 0);
 
   const rows = [];
   if (totalS != null) rows.push(["Yüklemeden modele", fmtSeconds(totalS)]);
@@ -320,9 +331,44 @@ handle.addEventListener("pointerdown", (e) => {
 });
 
 // ---------------------------------------------------------------- geri al / sıfırla / şablonlar
+// Değişiklik özeti: hangi araç ne kadar (çipe tıklayınca araç görünür)
+const TOOL_SHORT = {
+  dorsal_hump: "Sırt kemeri", tip_projection: "Uç çıkıklığı", tip_rotation: "Uç kalkıklığı",
+  tip_width: "Uç genişliği", alar_base: "Kanat tabanı", dorsum_width: "Sırt genişliği",
+};
+function renderSummary(values) {
+  const el = $("change-summary"), tools = state.toolsJson?.tools || [];
+  const ch = tools.filter((t) => Math.abs(values[t.id] || 0) > 1e-9);
+  if (!ch.length) {
+    el.innerHTML = `<span class="cs-empty">Değişiklik yok. Araçları kaydırın ya da bir şablon seçin.</span>`;
+    return;
+  }
+  const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+  el.innerHTML = `<span class="cs-count">${ch.length} değişiklik</span>` + ch.map((t) =>
+    `<button type="button" class="cs-chip" data-tool="${esc(t.id)}" title="${esc(t.label)}">`
+    + `${esc(TOOL_SHORT[t.id] || t.label)} <b>${fmtValue(values[t.id], normUnit(t.unit))}</b></button>`).join("");
+}
+$("change-summary").addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-tool]");
+  if (!b || !state.panel) return;
+  selectTab("tools");
+  state.panel.focus(b.dataset.tool);
+});
+
+// Panel sekmeleri
+function selectTab(id) {
+  for (const b of $("panel-tabs").querySelectorAll("button[data-tab]")) b.setAttribute("aria-selected", String(b.dataset.tab === id));
+  for (const p of document.querySelectorAll(".tab-pane")) p.classList.toggle("hidden", p.dataset.pane !== id);
+}
+$("panel-tabs").addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-tab]");
+  if (b) selectTab(b.dataset.tab);
+});
+
 function refreshButtons() {
   if (!state.panel) return;
   const values = state.panel.getValues();
+  renderSummary(values);
   $("btn-undo").disabled = !state.history?.canUndo;
   $("btn-reset").disabled = isZero(values);
   const single = $("label-single");
@@ -373,6 +419,7 @@ function refreshMetrics() {
   state.viewer.updateMeasure(after, before);
   const defs = metricDefs(state.toolsJson).filter((d) => after[d.id] != null);
   $("metrics-section").classList.toggle("hidden", defs.length === 0);
+  $("metrics-empty").classList.toggle("hidden", defs.length > 0);
   $("metrics-table").innerHTML = defs.map((d) => {
     const a = after[d.id], b = before[d.id];
     const changed = Math.abs(a - b) > (d.unit === "" ? 0.005 : 0.05);

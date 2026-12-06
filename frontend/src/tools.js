@@ -1,7 +1,6 @@
 // Araç paneli: kaydırıcılar tools.json'dan OTOMATİK üretilir (araç adı kodda yok).
 import { prepareTools, applyTools } from "./deform.js";
 import { fmtValue, normUnit } from "./format.js";
-import { VIEWS } from "./views.js";
 
 export class ToolPanel {
   constructor(container, viewer, toolsJson, { onCommit, onChange } = {}) {
@@ -21,29 +20,23 @@ export class ToolPanel {
     this.container.innerHTML = "";
     for (const t of this.tools) {
       const unit = normUnit(t.unit);
-      const viewLabel = VIEWS.find((v) => v.id === t.view)?.label || "";
       const row = document.createElement("div");
       row.className = "tool";
+      // Aralık uçları satır olarak yazılmaz (12 araçta panel çok uzuyordu): kaydırıcının ipucunda; bantta sıfır
+      // çentiği ve sıfırdan değere dolgu ne kadar değiştiğini gösterir. Görünüm seçimi üstteki görünüm düğmelerinde.
+      const range = `${fmtValue(t.min, unit)} … ${fmtValue(t.max, unit)}`;
       row.innerHTML = `
         <div class="tool-head">
           <label for="tool-${t.id}">${t.label}</label>
           <span class="tool-value" aria-live="polite"></span>
           <button type="button" class="tool-reset" title="Bu aracı sıfırla" aria-label="${t.label} sıfırla">↺</button>
         </div>
-        <input id="tool-${t.id}" type="range" min="${t.min}" max="${t.max}" step="${t.step ?? 0.1}" value="0" />
-        <div class="tool-scale">
-          <span>${fmtValue(t.min, unit)}</span>
-          ${viewLabel ? `<button type="button" class="tool-view" title="Kamerayı bu araç için önerilen görünüme al">Görünüm: ${viewLabel}</button>` : "<span></span>"}
-          <span>${fmtValue(t.max, unit)}</span>
-        </div>`;
+        <input id="tool-${t.id}" type="range" min="${t.min}" max="${t.max}" step="${t.step ?? 0.1}" value="0" title="${range}" />`;
       const input = row.querySelector("input");
-      // Kaydırıcı kamerayı oynatmaz: kullanıcının yakınlaştırdığı kadraj korunur. Önerilen görünüm (F7)
-      // aracın altındaki "Görünüm: …" düğmesiyle istenince açılır.
+      const span = t.max - t.min || 1;
+      input.style.setProperty("--z", String((0 - t.min) / span));
+      // Kaydırıcı kamerayı oynatmaz: kullanıcının yakınlaştırdığı kadraj korunur.
       const focusTool = () => this.setActive(t.id);
-      row.querySelector("button.tool-view")?.addEventListener("click", () => {
-        this.setActive(t.id);
-        this.viewer.goTo(t.view);
-      });
       input.addEventListener("pointerdown", focusTool);
       input.addEventListener("focus", focusTool);
       input.addEventListener("input", () => {
@@ -58,9 +51,18 @@ export class ToolPanel {
         this.onCommit(this.getValues());
       });
       this.container.appendChild(row);
-      this.rows[t.id] = { row, input, value: row.querySelector(".tool-value"), unit };
+      this.rows[t.id] = { row, input, value: row.querySelector(".tool-value"), unit, min: t.min, span };
     }
     this.sync();
+  }
+
+  // değişiklik özetindeki çipten: aracı görünür yap ve vurgula
+  focus(id) {
+    const r = this.rows[id];
+    if (!r) return;
+    this.setActive(id);
+    r.row.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    r.input.focus({ preventScroll: true });
   }
 
   setActive(id) {
@@ -92,6 +94,9 @@ export class ToolPanel {
       const v = this.values[t.id];
       r.value.textContent = fmtValue(v, r.unit);
       r.row.classList.toggle("changed", v !== 0);
+      const z = (0 - r.min) / r.span, p = (v - r.min) / r.span;      // bantta sıfırdan değere dolgu
+      r.input.style.setProperty("--lo", String(Math.min(z, p)));
+      r.input.style.setProperty("--hi", String(Math.max(z, p)));
     }
     // aynı karede birden çok input olayı → tek deformasyon
     if (!this.raf) {

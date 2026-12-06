@@ -17,6 +17,7 @@ import shutil
 import socket
 import tempfile
 import threading
+import asyncio
 import time
 import traceback
 import uuid
@@ -313,6 +314,68 @@ async def create_job(request: Request):
     log.info("İş %s kuyrukta (%s)", job_id, ", ".join(sorted(images)))
     _executor.submit(_run_job, job_id, upload_dir, images)
     return {"job_id": job_id}
+
+
+def _check_photo(slot: str, path: str) -> dict:
+    """Yükleme ekranı için tek fotoğraf ön kontrolü: pipeline'ın kendi ön işlemesi (aynı uyarılar) + yön kontrolü."""
+    from backend import preprocess as pp
+    vd = pp.get_preprocessor().process_view(slot, path)
+    is90 = slot.endswith("90")
+    face = vd.lmk_ok or (is90 and vd.profile is not None)
+    warnings = list(vd.warnings)
+    checks = [{"id": "face", "ok": bool(face), "label": "Yüz bulundu" if face else "Yüz bulunamadı"}]
+    if face and vd.yaw is not None and not is90 and slot != "alt":
+        a = abs(vd.yaw)
+        if slot == "front":
+            ok = a <= pp.YAW_TOL_FRONT
+        else:
+            sign = 1.0 if slot == "right45" else -1.0
+            ok = pp.YAW_MIN_45 <= a <= pp.YAW_MAX_45 and vd.yaw * sign > 0
+            if vd.yaw * sign < -pp.YAW_MIN_45:
+                warnings.append(f"{FIELD_LABELS[slot]}: baş ters yöne dönük görünüyor (diğer çapraz fotoğraf olabilir).")
+        checks.append({"id": "angle", "ok": bool(ok), "label": f"Açı ~{a:.0f}°"})
+    if is90 and vd.profile is not None and vd.face_mask is not None and vd.head_mask is not None:
+        left = pp.Preprocessor._facing_left(slot, vd.face_mask, vd.head_mask)
+        ok = left == (slot == "right90")
+        checks.append({"id": "angle", "ok": ok, "label": "Profil" if ok else "Ters profil"})
+        if not ok:
+            warnings.append(f"{FIELD_LABELS[slot]}: yüz beklenenin tersi yöne bakıyor (diğer profil olabilir).")
+    if vd.sharpness is not None:
+        ok = vd.sharpness >= pp.SHARPNESS_MIN
+        checks.append({"id": "sharp", "ok": ok, "label": "Net" if ok else "Bulanık"})
+    if vd.face_frac is not None and vd.face_frac < pp.FACE_MIN_FRAC:
+        checks.append({"id": "size", "ok": False, "label": "Yüz küçük"})
+    return {"available": True, "slot": slot, "checks": checks, "warnings": warnings,
+            "yaw": None if vd.yaw is None else round(float(vd.yaw), 1),
+            "sharpness": None if vd.sharpness is None else round(float(vd.sharpness), 1)}
+
+
+@app.post("/api/check_photo")
+async def check_photo(request: Request):
+    """Fotoğraf seçilince çağrılır (iş başlamadan): yüz, açı, netlik. Gerçek pipeline yoksa {available: false}."""
+    form = await request.form()
+    slot, f = str(form.get("slot") or ""), form.get("file")
+    if slot not in REQUIRED + OPTIONAL or slot == "video" or f is None or isinstance(f, str):
+        raise HTTPException(400, "Geçersiz istek.")
+    ext = Path(f.filename or "").suffix.lower()
+    if ext not in PHOTO_EXT:
+        raise HTTPException(400, "Desteklenmeyen dosya türü.")
+    if "mock" in (_State.pipeline_name or "") or _State.missing_assets:
+        return {"available": False}
+    data = await f.read(MAX_PHOTO_MB * 1024 * 1024 + 1)
+    if len(data) > MAX_PHOTO_MB * 1024 * 1024:
+        raise HTTPException(400, f"Dosya {MAX_PHOTO_MB} MB sınırını aşıyor.")
+    tmp = Path(tempfile.mkdtemp(prefix="nose_check_"))
+    try:
+        path = tmp / f"{slot}{ext}"
+        path.write_bytes(data)
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(_executor, _check_photo, slot, str(path))   # MediaPipe tek iş parçacığında
+    except Exception:                                                                 # kontrol yüklemeyi asla engellemez
+        log.warning("Fotoğraf kontrolü başarısız:\n%s", traceback.format_exc())
+        return {"available": False}
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 @app.get("/api/jobs/latest")

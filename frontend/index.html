@@ -7,7 +7,7 @@
     <title>Burun Simülasyonu</title>
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%2317212B'/%3E%3Cpath d='M15 7c1 4 3 8 5.5 11.5.8 1.2-.2 2.8-1.7 2.6l-3.3-.4' fill='none' stroke='%23F4F6F7' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
   </head>
-  <body>
+  <body data-screen="screen-upload">
     <div class="studio" aria-hidden="true"></div>
 
     <header class="topbar">
@@ -16,6 +16,7 @@
         <span>Burun Simülasyonu</span>
       </div>
       <div class="topbar-right">
+        <span id="sys-dot" class="sys-dot hidden" role="status"></span>
         <span id="timer-badge" class="badge hidden"></span>
         <button id="btn-new" class="quiet hidden" type="button">Yeni model</button>
       </div>
@@ -28,8 +29,8 @@
           <div id="sys-status" class="msg-box hidden"></div>
 
           <div class="upload-hero">
-            <h1>Üç fotoğraftan, kişiye özel 3D burun simülasyonu</h1>
-            <p class="lead">Ön ve iki yan çapraz fotoğraf yeterli. İyi ve eşit ışık, nötr ifade, gözlüksüz; yüz kadrajın büyük kısmını kaplasın.</p>
+            <h1>Üç fotoğraftan 3D burun</h1>
+            <p class="lead">Ön ve iki çapraz fotoğraftan kişiye özel 3D model. Eşit ışık, nötr ifade, gözlüksüz; yüz kadrajı doldursun.</p>
             <div class="hero-actions">
               <button id="btn-bulk" class="quiet" type="button" title="Birden çok dosya seçin; adlarına göre alanlara yerleşir">
                 <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
@@ -47,11 +48,11 @@
 
           <div class="slots slots-required" id="slots-required"></div>
 
-          <details class="optional" open>
-            <summary>Profil fotoğrafları ve video <span class="muted">isteğe bağlı</span></summary>
-            <p class="hint">Profil fotoğrafları burnun doğruluğunu artırır. Başı sağdan sola yavaşça çeviren 5–10 saniyelik bir video, modeli her açıdan iyileştirir.</p>
+          <section class="optional" aria-labelledby="optional-title">
+            <h2 class="optional-title" id="optional-title">Profil fotoğrafları ve video <span class="muted">isteğe bağlı</span></h2>
+            <p class="hint">Burnun ve kafa şeklinin doğruluğunu artırır.</p>
             <div class="slots slots-optional" id="slots-optional"></div>
-          </details>
+          </section>
 
           <div id="upload-errors" class="msg-box error hidden"></div>
 
@@ -126,26 +127,47 @@
           </div>
 
           <aside class="panel">
-            <div class="panel-head">
-              <h2>Burun araçları</h2>
-              <div class="btn-row">
-                <button id="btn-undo" class="quiet sm" type="button" title="Geri al (Ctrl+Z)" disabled>Geri al</button>
-                <button id="btn-reset" class="quiet sm" type="button" disabled>Sıfırla</button>
+            <div class="panel-sticky">
+              <h2 class="visually-hidden">Burun araçları</h2>
+              <div class="cs-row">
+                <div class="change-summary" id="change-summary" aria-live="polite"></div>
+                <div class="btn-row cs-actions">
+                  <button id="btn-undo" class="quiet sm" type="button" title="Geri al (Ctrl+Z)" disabled>Geri al</button>
+                  <button id="btn-reset" class="quiet sm" type="button" disabled>Sıfırla</button>
+                </div>
+              </div>
+              <div class="tabs" role="tablist" id="panel-tabs">
+                <button type="button" role="tab" data-tab="tools" aria-selected="true">Araçlar</button>
+                <button type="button" role="tab" data-tab="metrics" aria-selected="false">Ölçümler</button>
+                <button type="button" role="tab" data-tab="export" aria-selected="false">Dışa aktar</button>
               </div>
             </div>
+
+            <div class="tab-pane" data-pane="tools" role="tabpanel">
             <div id="tool-list"></div>
 
             <div class="panel-section hidden" id="presets-section">
               <h3>Hazır şablonlar</h3>
               <div class="chips" id="presets"></div>
             </div>
+            </div>
 
+            <div class="tab-pane hidden" data-pane="metrics" role="tabpanel">
+            <p class="note tab-empty hidden" id="metrics-empty">Bu modelde klinik ölçüm yok.</p>
             <div class="panel-section hidden" id="metrics-section">
               <h3>Klinik ölçümler</h3>
               <table class="metrics" id="metrics-table"></table>
               <p class="note">Bilgilendirme amaçlıdır, tıbbi tavsiye değildir. Aralıklar cinsiyete ve etnik kökene göre değişir.</p>
             </div>
 
+            <details class="panel-section" id="verify-section">
+              <summary><h3>Ölçek doğrulaması</h3></summary>
+              <p class="note">Her araç uç değerinde uygulanır; referans noktadaki gerçek hareket modelde ölçülür.</p>
+              <table class="metrics" id="verify-table"></table>
+            </details>
+            </div>
+
+            <div class="tab-pane hidden" data-pane="export" role="tabpanel">
             <div class="panel-section">
               <h3>Dışa aktar</h3>
               <label class="prefix-row">Dosya adı öneki
@@ -161,16 +183,10 @@
               </div>
             </div>
 
-            <details class="panel-section" id="verify-section">
-              <summary><h3>Ölçek doğrulaması</h3></summary>
-              <p class="note">Her araç uç değerinde uygulanır; referans noktadaki gerçek hareket modelde ölçülür.</p>
-              <table class="metrics" id="verify-table"></table>
-            </details>
-
-            <div class="panel-section" id="info-section">
               <h3>Model bilgisi</h3>
               <div id="model-info"></div>
               <div id="viewer-warnings" class="msg-box warn hidden"></div>
+            </div>
             </div>
           </aside>
         </div>
