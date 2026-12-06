@@ -38,6 +38,8 @@ SIGMA_PROF = 1.5              # px: profil gürültüsü (segmentasyon ~1 px)
 PROF_WEIGHT = 1.0
 SIGMA_LMK = 4.0               # fit.SIGMA ile aynı ölçek (1000 px'lik yüzde px)
 NOSE_WEIGHT = 3.0
+# video kareleri (video.py): MediaPipe burun noktaları da kullanılsın mı; kullanılırsa görüş ağırlığıyla (ViewData.weight)
+VIDEO_IN_NOSE = True
 LAMBDA_LAP = 10.0             # mm cinsinden δ Laplacian'ı
 LAMBDA_DELTA = 0.02           # mm² başına
 LAMBDA_SYM = 1.0
@@ -178,13 +180,16 @@ def refine(views: dict, res, steps: int = STEPS, verbose: bool = False) -> NoseR
     lmk_b = T(fl.lmk_b_coords[lmk_use])
     lmk_w = T(np.where(fl.lmk_is_nose[lmk_use], NOSE_WEIGHT, 1.0))
     from backend.preprocess import EXTRA_VIEWS
-    lmk_obs, lmk_scale = {}, {}
+    lmk_obs, lmk_scale, lmk_vw = {}, {}, {}
     for n in res.view_names:
         v = views[n]
+        if getattr(v, "kind", "photo") == "video" and not VIDEO_IN_NOSE:
+            continue
         if v.lmk_ok and n not in EXTRA_VIEWS:      # alttan: MediaPipe burun noktaları bıyık / dudak üstüne düşüyor
             L = v.landmarks[fl.lmk_mp_index, :2]
             lmk_obs[n] = T(L[lmk_use])
             lmk_scale[n] = 1000.0 / float(np.linalg.norm(L.max(0) - L.min(0))) / SIGMA_LMK
+            lmk_vw[n] = float(getattr(v, "weight", 1.0))
 
     prof, cand = {}, {}
     with torch.no_grad():
@@ -272,7 +277,7 @@ def refine(views: dict, res, steps: int = STEPS, verbose: bool = False) -> NoseR
         for n, o in lmk_obs.items():
             X = (V[lmk_tri] * lmk_b[..., None]).sum(-2)
             e = (project(n, X) - o) * lmk_scale[n]
-            total = total + 0.5 * (huber(e).sum(-1) * lmk_w).sum()
+            total = total + 0.5 * lmk_vw[n] * (huber(e).sum(-1) * lmk_w).sum()
         for n, (ys, obs, _) in prof.items():
             total = total + PROF_WEIGHT * 0.5 * huber((silhouette(n, V) - obs) / SIGMA_PROF).sum()
         for n, o in nos.items():

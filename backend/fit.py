@@ -63,6 +63,9 @@ OVAL_OBLIQUE_SIN = 0.34     # kamera yönü orta düzlemden ~20°'den fazla ayr�
 OVAL_Y_TOP = 0.03           # eğrinin üst ucu (m, şablonda): göz hizası; 234/454 bunun altında kalır
 SIGMA_OVAL = 6.0            # oval noktaları iç landmark'lardan gürültülü (sakal, gölge)
 OVAL_WEIGHT = 1.0
+# video karelerinde (video.py) oval terimi: büyük açıda MediaPipe yanak/çene konturu güvenilmez, fotoğraf ovalleriyle
+# çekişiyordu (bkz. video.py notu)
+VIDEO_OVAL = False
 # Kafa derinliği (burun ucu → kulak): hiçbir gözlem belirlemiyor, β önseli ortalama kafayı tutuyor. Test kişilerinde
 # model kulağı 90° fotoğrafta gerçek kulağın 1.5–4 cm önüne (yanağa, favoriye) düşüyor, doku orada hayalet kulak
 # bırakıyordu; göz ve dudak noktaları doğru yerde, kamera mesafesi makul (perspektif ±%40 kulağı ≤ 13 mm kaydırır):
@@ -462,6 +465,7 @@ def fit(views: dict, steps_rigid: int = STEPS_RIGID, steps_shape: int = STEPS_SH
 
     f0 = {n: float(views[n].K[0, 0]) for n in names}
     c0 = {n: views[n].K[:2, 2].astype(np.float64) for n in names}
+    view_w = {n: float(getattr(views[n], "weight", 1.0)) for n in names}   # video kareleri < 1 (video.VIDEO_WEIGHT)
 
     # ---- 1) PnP başlangıcı (β = 0)
     t0 = time.perf_counter()
@@ -534,12 +538,12 @@ def fit(views: dict, steps_rigid: int = STEPS_RIGID, steps_shape: int = STEPS_SH
             P = project(n, X if oval else L3)
             e = (P[:len(L3)] - obs[n]) * (1000.0 / scale[n]) / SIGMA
             w = vis_w[n] * torch.where(is_nose, NOSE_WEIGHT, 1.0)
-            total = total + 0.5 * (torch.nn.functional.huber_loss(e, torch.zeros_like(e), reduction="none",
-                                                                  delta=1.0).sum(-1) * w).sum()
+            total = total + 0.5 * view_w[n] * (torch.nn.functional.huber_loss(
+                e, torch.zeros_like(e), reduction="none", delta=1.0).sum(-1) * w).sum()
             if oval and n in oval_obs:
                 e2 = oval_d2(n, P[len(L3):]) * (1000.0 / scale[n] / SIGMA_OVAL) ** 2
                 hub = torch.where(e2 < 1.0, 0.5 * e2, torch.sqrt(e2.clamp_min(1.0)) - 0.5)   # huber, δ = 1
-                total = total + 0.5 * OVAL_WEIGHT * hub.sum()
+                total = total + 0.5 * view_w[n] * OVAL_WEIGHT * hub.sum()
         if use_prof:
             for n in prof_views:
                 ks, o = obs[n]
@@ -593,6 +597,8 @@ def fit(views: dict, steps_rigid: int = STEPS_RIGID, steps_shape: int = STEPS_SH
             pc = X0 @ R.T + t
             cosv = ((ln @ R.T) * (-pc / np.linalg.norm(pc, axis=1, keepdims=True))).sum(1)
             vis_w[n] = T(np.clip((cosv + 0.1) / 0.35, 0.05, 1.0))
+            if getattr(views[n], "kind", "photo") == "video" and not VIDEO_OVAL:
+                continue
             pts = _oval_points(R.astype(np.float64), t.astype(np.float64), n == "front")
             allowed = np.zeros((len(pts), len(curve) - 1), bool)
             for i, (_, key) in enumerate(pts):

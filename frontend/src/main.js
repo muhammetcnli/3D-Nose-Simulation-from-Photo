@@ -205,6 +205,9 @@ function renderInfo(job, info, totalS) {
   if (job?.elapsed_s) rows.push(["Sunucu süresi", fmtSeconds(job.elapsed_s)]);
   for (const [k, v] of Object.entries(job?.timings || {})) rows.push([`· ${STEP_LABELS[k] || k}`, fmtSeconds(v)]);
   rows.push(["Vertex sayısı", info.vertexCount.toLocaleString("tr-TR")]);
+  // F13: videodan şekle katılan kareler (doku yalnız fotoğraflardan)
+  const vsel = state.report?.video?.selected || [];
+  if (vsel.length) rows.push(["Videodan kare", `${vsel.length} (${vsel.map((s) => s.label.replace(/^Video /, "")).join(", ")})`]);
   const mock = state.toolsJson?.mock || state.report?.mock || (job?.pipeline || "").includes("mock");
   $("model-info").innerHTML =
     (mock ? `<div class="mock-flag">SAHTE MODEL (geliştirme)</div>` : "") +

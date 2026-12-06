@@ -36,8 +36,13 @@ export class ProofController {
     const usable = this.views.length > 0;
     this.els.button.disabled = !usable;
     this.els.button.title = usable ? "Modeli fotoğrafın üstünde gör" : "Bu modelde kamera bilgisi yok";
-    this.els.views.innerHTML = this.views.map((v) =>
-      `<button type="button" data-proof-view="${v.name}" title="${SLOT_TITLE[v.name] || v.name}">${SLOT_SHORT[v.name] || v.name}</button>`).join("");
+    // video kareleri (video_r22 …): rapordaki etiket ("Video sağ 21°"), düğmede kısa hali ("V sağ 21°")
+    const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+    this.els.views.innerHTML = this.views.map((v) => {
+      const title = v.label || SLOT_TITLE[v.name] || v.name;
+      const short = v.label ? v.label.replace(/^Video /, "V ") : SLOT_SHORT[v.name] || v.name;
+      return `<button type="button" data-proof-view="${esc(v.name)}" title="${esc(title)}">${esc(short)}</button>`;
+    }).join("");
     this.els.views.onclick = (e) => {
       const b = e.target.closest("button[data-proof-view]");
       if (b) this.show(b.dataset.proofView);

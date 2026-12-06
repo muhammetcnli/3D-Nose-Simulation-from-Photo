@@ -58,6 +58,8 @@ def save_full_res(pr, job_dir: Path) -> None:
     from backend.imio import imwrite
     from backend.preprocess import load_image
     for n, v in pr.views.items():
+        if getattr(v, "kind", "photo") == "video":         # video karesi dokuya girmez, dosyası da yok
+            continue
         try:
             full, _ = load_image(v.source, max_side=10 ** 6)
             if full.shape[1] > 1.05 * v.image.shape[1]:
@@ -102,11 +104,34 @@ def run(job_dir: str, images: dict[str, str], progress_cb) -> dict:
     # ---- 1) preprocess
     step("preprocess")
     photos = {k: v for k, v in images.items() if k != "video"}
+    vjob = None
+    if images.get("video"):           # video çözme arka planda, fotoğrafların ön işlemesiyle paralel (bkz. video.py)
+        try:
+            from backend import video
+            vjob = video.start(images["video"])
+        except Exception as e:
+            vjob = e
     pr = _preprocessor().run(photos)
     if pr.fatal:
         raise PipelineError(pr.fatal)
     for w in pr.warnings:
         warn(w)
+    # video (isteğe bağlı, F13): ara açılardan birkaç kare fit'e ek görüş olarak girer (bkz. video.py)
+    vinfo = None
+    if vjob is not None:
+        try:
+            if isinstance(vjob, Exception):
+                raise vjob
+            frames, vinfo = video.select_frames(_preprocessor(), vjob, pr.views)
+            pr.views.update(frames)
+            if vinfo.get("error") == "açılamadı":
+                warn("Video açılamadı (desteklenmeyen biçim ya da bozuk dosya); model yalnız fotoğraflardan kuruldu.")
+            elif not frames:
+                warn("Videoda kullanılabilir kare bulunamadı (yüz görünmüyor, baş yeterince dönmüyor ya da kareler "
+                     "bulanık); model yalnız fotoğraflardan kuruldu.")
+        except Exception as e:
+            vinfo = {"error": f"{type(e).__name__}: {e}"}
+            fallback("preprocess", e, "yalnız fotoğraflar", "Video işlenemedi; model yalnız fotoğraflardan kuruldu.")
     paths = save_views(pr, job_dir)
     for n, v in pr.views.items():
         imwrite(job_dir / "views" / f"{n}.jpg", cv2.cvtColor(v.image, cv2.COLOR_RGB2BGR))
@@ -162,6 +187,8 @@ def run(job_dir: str, images: dict[str, str], progress_cb) -> dict:
     timings["total"] = round(time.perf_counter() - t_start, 3)
 
     from backend.preprocess import EXTRA_VIEWS
+    is_video = lambda n: getattr(pr.views.get(n), "kind", "photo") == "video"
+    vid_err = [float(e) for n, e in zip(res.view_names, res.reproj_px) if is_video(n)]
     oval = [None if res.oval_px is None or not np.isfinite(e) else round(float(e), 2)
             for e in (res.oval_px if res.oval_px is not None else [np.nan] * len(res.view_names))]
     oval_ok = [e for e in oval if e is not None]
@@ -180,11 +207,14 @@ def run(job_dir: str, images: dict[str, str], progress_cb) -> dict:
                    "K": res.K[k].round(3).tolist(), "R": res.R[k].round(6).tolist(), "t": res.t[k].round(6).tolist(),
                    "reproj_px": round(float(res.reproj_px[k]), 2),
                    "oval_px": oval[k],
+                   "kind": getattr(pr.views[n], "kind", "photo"),
+                   "label": getattr(pr.views[n], "label", "") or None,
                    # ±90°: kulak arka kenarı farkı (fotoğraf − model, mm), kafa derinliği düzeltmesinden önce / sonra
                    "ear": _jsonable(getattr(res, "ear", {}).get(n))} for k, n in enumerate(res.view_names)],
-        # ortalama yalnız fit görüşlerinde (alttan görüşün PnP hatası ayrı: views[].reproj_px)
+        # ortalama yalnız fotoğraf fit görüşlerinde (alttan görüşün PnP hatası ve video kareleri ayrı)
         "accuracy": {"reproj_px_mean": round(float(np.mean([e for n, e in zip(res.view_names, res.reproj_px)
-                                                            if n not in EXTRA_VIEWS])), 2),
+                                                            if n not in EXTRA_VIEWS and not is_video(n)])), 2),
+                     "reproj_px_video_mean": round(float(np.mean(vid_err)), 2) if vid_err else None,
                      # yanak/çene ovali noktalarının model yüz sınırına ortalama uzaklığı (ön / 45° görüşler)
                      "oval_px_mean": round(float(np.mean(oval_ok)), 2) if oval_ok else None,
                      # burun profil siluetinin fotoğraftan ortalama farkı (±90° görüşler, nasion → subnasale)
@@ -195,6 +225,8 @@ def run(job_dir: str, images: dict[str, str], progress_cb) -> dict:
                      "head_depth_mm": round(float(getattr(res, "head_depth_mm", 0.0)), 1),
                      "head_depth_req_mm": round(float(getattr(res, "head_depth_req_mm", 0.0)), 1),
                      "scalp_mm": round(float(getattr(res, "scalp_mm", 0.0)), 1)},
+        # video: dosya, süre, taranan kare, yaw aralığı ve fit'e giren kareler (yoksa None)
+        "video": _jsonable(vinfo),
         "nose": None if nres is None else {
             "silhouette_err_mm": {n: {"flame": round(a, 2), "nose": round(b, 2)}
                                   for n, (a, b) in nres.silhouette_err_mm.items()},
@@ -292,7 +324,7 @@ def simple_texture(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: dict,
     wsum = np.zeros(len(P), np.float32)
     for k, n in enumerate(res.view_names):
         vw = views[n]
-        if not vw.lmk_ok:
+        if not vw.lmk_ok or getattr(vw, "kind", "photo") == "video":
             continue
         K, R, t = res.K[k].astype(np.float32), res.R[k].astype(np.float32), res.t[k].astype(np.float32)
         pc = P @ R.T + t

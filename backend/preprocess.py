@@ -208,6 +208,9 @@ class ViewData:
     focal_src: str = "f35"                               # exif_focal kaynağı: f35, sensor, model, guess, none
     camera: str = ""                                     # EXIF üretici + model
     nostril_mask: np.ndarray | None = None               # alt: burun delikleri (0 yok, 1 / 2 iki delik), bulunamazsa None
+    kind: str = "photo"                                  # "photo" ya da "video" (videodan seçilen kare, bkz. video.py)
+    weight: float = 1.0                                  # fit'te görüşün kayıp ağırlığı (video kareleri daha düşük)
+    label: str = ""                                      # arayüz etiketi (video kareleri: "Video sağ 22°")
 
     @property
     def f(self) -> float:
@@ -385,18 +388,36 @@ class Preprocessor:
         with Image.open(path) as im:
             _, vd.focal_src, vd.camera = exif_focal(im)
             vd.focal_exif = vd.focal_src in ("f35", "sensor", "model")
+        self._process(vd)
+        return vd
+
+    def process_array(self, name: str, img: np.ndarray, f: float, **fields) -> ViewData:
+        """Dosyası olmayan görüntü (video karesi): RGB uint8, uzun kenar ≤ MAX_SIDE, f piksel. fields: ViewData alanları."""
+        H, W = img.shape[:2]
+        K = np.array([[f, 0, W / 2], [0, f, H / 2], [0, 0, 1]], dtype=np.float64)
+        vd = ViewData(name=name, image=np.ascontiguousarray(img), K=K, **fields)
+        self._process(vd)
+        return vd
+
+    def _process(self, vd: ViewData) -> None:
+        name, img = vd.name, vd.image
+        H, W = img.shape[:2]
         mp_img = self._mp.Image(image_format=self._mp.ImageFormat.SRGB, data=np.ascontiguousarray(img))
 
+        # video karesi (video.py) yalnız landmark için fit'e girer: segmentasyon (iki geçiş, ~0.3 sn) atlanır, maskeler
+        # landmark zarfından (doku, profil, kulak ve saç adımları video karelerini kullanmaz)
+        light = vd.kind == "video"
         # segmentasyon: önce tüm görüntü, sonra baş bölgesi kırpılıp tekrar (model 256x256 çalışır; kırpınca
         # etkin çözünürlük 2-4 kat artar, profil kenarı ~2 mm yerine ~0.5-1 mm hassasiyete iner)
-        cat = self._segment(img)
-        cat = self._refine_head(img, cat)
-        person = _largest_component(np.where(cat != SEG_BG, 255, 0).astype(np.uint8))
-        head = np.where(np.isin(cat, (SEG_HAIR, SEG_FACE)) & (person > 0), 255, 0).astype(np.uint8)
-        head = _largest_component(head) if head.any() else head
-        face_skin = np.where((cat == SEG_FACE) & (person > 0), 255, 0).astype(np.uint8)
-        vd.person_mask, vd.head_mask = person, head
-        vd.seg = np.where(person > 0, cat, SEG_BG).astype(np.uint8)   # arkadaki başka kişiler atılır
+        if not light:
+            cat = self._segment(img)
+            cat = self._refine_head(img, cat)
+            person = _largest_component(np.where(cat != SEG_BG, 255, 0).astype(np.uint8))
+            head = np.where(np.isin(cat, (SEG_HAIR, SEG_FACE)) & (person > 0), 255, 0).astype(np.uint8)
+            head = _largest_component(head) if head.any() else head
+            face_skin = np.where((cat == SEG_FACE) & (person > 0), 255, 0).astype(np.uint8)
+            vd.person_mask, vd.head_mask = person, head
+            vd.seg = np.where(person > 0, cat, SEG_BG).astype(np.uint8)   # arkadaki başka kişiler atılır
 
         # landmark
         res = self.landmarker.detect(mp_img)
@@ -413,6 +434,13 @@ class Preprocessor:
                 vd.R_init = _GL2CV @ Rmp
                 vd.yaw, vd.pitch = yaw, pitch
                 vd.blendshapes = {c.category_name: float(c.score) for c in res.face_blendshapes[0]}
+
+        if light:
+            face_skin = np.zeros((H, W), np.uint8)
+            if vd.lmk_ok:
+                cv2.fillConvexPoly(face_skin, cv2.convexHull(np.round(vd.landmarks[:, :2]).astype(np.int32)), 255)
+            person = head = face_skin
+            vd.person_mask, vd.head_mask = person, head
 
         # burun maskesi (landmark varsa) ve yüz maskesi
         nose = np.zeros((H, W), np.uint8)
@@ -440,7 +468,6 @@ class Preprocessor:
         vd.face_mask = np.maximum(face_skin, nose)
 
         self._quality(vd, face_skin)
-        return vd
 
     def _segment(self, img: np.ndarray) -> np.ndarray:
         h, w = img.shape[:2]

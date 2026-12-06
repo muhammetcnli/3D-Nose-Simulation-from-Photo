@@ -1267,11 +1267,14 @@ def add_detail(tex: np.ndarray, info: dict, verts: np.ndarray, faces: np.ndarray
 
 
 def views_from_fit(fit: dict) -> list[dict]:
+    """Dokuya giren görüşler: fotoğraflar. Video kareleri (video_*) yalnız şekil için: sıkıştırma ve hareket
+    bulanıklığı dokuyu yumuşatıyor, renk/pozlama da fotoğraflardan farklı."""
     hr = fit.get("images_hr") or [None] * len(fit["view_names"])
     return [{"name": str(n), "K": fit["K"][i], "R": fit["R"][i], "t": fit["t"][i],
              "image": fit["images"][i], "image_hr": hr[i], "mask": fit["masks"][i],
              "person": fit["person"][i] if "person" in fit else None,
-             "seg": fit["seg"][i] if "seg" in fit else None} for i, n in enumerate(fit["view_names"])]
+             "seg": fit["seg"][i] if "seg" in fit else None} for i, n in enumerate(fit["view_names"])
+            if not str(n).startswith("video_")]
 
 
 def write_debug(prefix: str, verts: np.ndarray, faces: np.ndarray, uvd: dict, tex: np.ndarray, info: dict) -> None:
