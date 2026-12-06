@@ -673,6 +673,8 @@ ALIGN_W = 0.05        # iki gorusun de bu agirligin ustunde gordugu yuz texel'le
 ALIGN_HP = 8.0        # texel (2048): akis girdisi yuksek gecirgen (isik / pozlama farki akisi bozmasin)
 ALIGN_SMOOTH = 6.0    # texel: akis guvenle agirlikli yumusatilir, ortusme disina sonumlenerek tasinir
 ALIGN_MAX_MM = 6.0    # en buyuk duzeltme (yuz yuzeyinde mm)
+ALIGN_REGIONS = ("eye_region", "nose", "lips")  # akis yalniz burada (cift kenar burada gorunur); yanak / sakalda
+                      # akis sakal tellerini yanlis tele esleyip dokuyu dalgalandiriyor (zikzak kil)
 
 
 def _remap(img: np.ndarray, x: np.ndarray, y: np.ndarray) -> np.ndarray:
@@ -993,7 +995,12 @@ def bake_views(verts: np.ndarray, faces: np.ndarray, uvd: dict, views: list[dict
     flows = {}
     if ALIGN_VIEWS:
         try:
-            flows = align_views(per_view, rr, cc, S, P.astype(np.float32), face_t, views, info)
+            align_t = face_t
+            if len(verts) == 5023 and ALIGN_REGIONS:
+                am = np.zeros(len(verts))
+                am[np.unique(np.concatenate([flame_mask(k) for k in ALIGN_REGIONS]))] = 1.0
+                align_t = face_t & ((am[tri] * b).sum(1) > 0.5)
+            flows = align_views(per_view, rr, cc, S, P.astype(np.float32), align_t, views, info)
         except Exception as e:                                   # noqa: BLE001  hizalama olmazsa eski davranis
             info["align_error"] = f"{type(e).__name__}: {e}"
     used = []
