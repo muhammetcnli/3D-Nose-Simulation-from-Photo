@@ -135,7 +135,8 @@ fotoğrafta burun görüntünün **soluna** bakar, kişinin **sol** yanağı gö
 
 | Yöntem | Yol | Açıklama |
 |---|---|---|
-| POST | `/api/jobs` | multipart alanları: `front`, `right45`, `left45` zorunlu; `right90`, `left90`, `alt` (alttan, burun altı), `video` isteğe bağlı. Yanıt `{job_id}` |
+| POST | `/api/jobs` | multipart; `mode`: `photo` ya da `video` (iki ayrı iş). `photo`: `front`, `right45`, `left45` zorunlu; `right90`, `left90`, `alt` (alttan, burun altı) isteğe bağlı. `video`: yalnız `video` (ön, 45° ve profil kareleri videodan seçilir, `video.extract_views`). `mode` yoksa eski davranış (fotoğraflar zorunlu, `video` ek). Yanıt `{job_id}` |
+| POST | `/api/check_photo` | `slot`, `file` → `{checks, warnings, reject, suggest}`. `reject`: fotoğraf bu alana ait değil (yüz / kişi yok, açı açıkça başka alanın; `preprocess.reject_reason`), arayüz kabul etmez; `suggest`: ait göründüğü alan |
 | GET | `/api/jobs/{id}` | `{status: queued\|running\|done\|failed, step, progress: 0–1, elapsed_s, timings: {step: s}, warnings: [str]}` |
 | GET | `/api/jobs/{id}/model.glb` | |
 | GET | `/api/jobs/{id}/tools.json` | |

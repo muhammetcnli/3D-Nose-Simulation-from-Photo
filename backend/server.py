@@ -37,6 +37,10 @@ DIST_DIR = ROOT / "frontend" / "dist"
 
 REQUIRED = ("front", "right45", "left45")
 OPTIONAL = ("right90", "left90", "alt", "video")
+# Yükleme türü (form alanı "mode"): fotoğraf (üç zorunlu + isteğe bağlı profil / alttan) ya da yalnız video.
+# İki iş ayrı: fotoğraf modunda video, video modunda fotoğraflar alınmaz. "mode" yoksa eski davranış: fotoğraflar
+# zorunlu, video ek (ön fotoğraf yok ve video varsa video modu).
+MODE_FIELDS = {"photo": (REQUIRED, ("right90", "left90", "alt")), "video": (("video",), ())}
 FIELD_LABELS = {
     "front": "Ön", "right45": "Sağ 45°", "left45": "Sol 45°",
     "right90": "Sağ 90°", "left90": "Sol 90°", "alt": "Alttan", "video": "Video",
@@ -265,11 +269,19 @@ async def create_job(request: Request):
     form = await request.form()
     errors: dict[str, str] = {}
     files: dict[str, UploadFile] = {}
-    for name in REQUIRED + OPTIONAL:
+    has = lambda n: not (form.get(n) is None or isinstance(form.get(n), str) or not form.get(n).filename)
+    mode = str(form.get("mode") or "")
+    if mode in MODE_FIELDS:
+        required, optional = MODE_FIELDS[mode]
+    elif has("video") and not has("front"):
+        mode, (required, optional) = "video", MODE_FIELDS["video"]
+    else:
+        mode, required, optional = "photo", REQUIRED, OPTIONAL
+    for name in required + optional:
         f = form.get(name)
-        if f is None or isinstance(f, str) or not f.filename:
-            if name in REQUIRED:
-                errors[name] = f"{FIELD_LABELS[name]} fotoğrafı eksik."
+        if not has(name):
+            if name in required:
+                errors[name] = "Video eksik." if name == "video" else f"{FIELD_LABELS[name]} fotoğrafı eksik."
             continue
         ext = Path(f.filename).suffix.lower()
         allowed = VIDEO_EXT if name == "video" else PHOTO_EXT
@@ -311,7 +323,7 @@ async def create_job(request: Request):
             "started_at": None, "elapsed_s": 0.0, "timings": {}, "warnings": [],
             "error": None, "pipeline": _State.pipeline_name, "created_at": time.time(),
         }
-    log.info("İş %s kuyrukta (%s)", job_id, ", ".join(sorted(images)))
+    log.info("İş %s kuyrukta (%s: %s)", job_id, mode, ", ".join(sorted(images)))
     _executor.submit(_run_job, job_id, upload_dir, images)
     return {"job_id": job_id}
 
@@ -320,6 +332,7 @@ def _check_photo(slot: str, path: str) -> dict:
     """Yükleme ekranı için tek fotoğraf ön kontrolü: pipeline'ın kendi ön işlemesi (aynı uyarılar) + yön kontrolü."""
     from backend import preprocess as pp
     vd = pp.get_preprocessor().process_view(slot, path)
+    rej = pp.reject_reason(vd)
     is90 = slot.endswith("90")
     face = vd.lmk_ok or (is90 and vd.profile is not None)
     warnings = list(vd.warnings)
@@ -327,7 +340,7 @@ def _check_photo(slot: str, path: str) -> dict:
     if face and vd.yaw is not None and not is90 and slot != "alt":
         a = abs(vd.yaw)
         if slot == "front":
-            ok = a <= pp.YAW_TOL_FRONT
+            ok = a <= pp.REJECT_FRONT_YAW
         else:
             sign = 1.0 if slot == "right45" else -1.0
             ok = pp.YAW_MIN_45 <= a <= pp.YAW_MAX_45 and vd.yaw * sign > 0
@@ -345,7 +358,12 @@ def _check_photo(slot: str, path: str) -> dict:
         checks.append({"id": "sharp", "ok": ok, "label": "Net" if ok else "Bulanık"})
     if vd.face_frac is not None and vd.face_frac < pp.FACE_MIN_FRAC:
         checks.append({"id": "size", "ok": False, "label": "Yüz küçük"})
+    if rej is not None:                      # reddedilen fotoğrafın uyarıları gösterilmez: neden tek başına yeter
+        warnings = []
     return {"available": True, "slot": slot, "checks": checks, "warnings": warnings,
+            # reject: bu alana ait değil (yüz / kişi yok, açı açıkça başka alanın); arayüz dosyayı kabul etmez.
+            # suggest: ait göründüğü alan (arayüz boşsa oraya taşır)
+            "reject": None if rej is None else rej[0], "suggest": None if rej is None else rej[1],
             "yaw": None if vd.yaw is None else round(float(vd.yaw), 1),
             "sharpness": None if vd.sharpness is None else round(float(vd.sharpness), 1)}
 

@@ -1,13 +1,13 @@
 import { checkPhoto } from "./api.js";
 // F1 + F2 (istemci tarafı): etiketli yükleme alanları, sürükle-bırak, önizleme, anlaşılır uyarılar.
 export const SLOTS = [
-  { id: "front", title: "Ön", short: "Ön", required: true, angle: 0, hint: "Yüz kameraya dönük, nötr ifade." },
-  { id: "right45", title: "Sağ 45°", short: "Sağ 45°", required: true, angle: 45, hint: "Başınızı kendi sağınıza yaklaşık 45° çevirin." },
-  { id: "left45", title: "Sol 45°", short: "Sol 45°", required: true, angle: -45, hint: "Başınızı kendi solunuza yaklaşık 45° çevirin." },
-  { id: "right90", title: "Sağ 90° (profil)", short: "Sağ 90°", required: false, angle: 90, hint: "Başınızı tamamen sağa çevirin." },
-  { id: "left90", title: "Sol 90° (profil)", short: "Sol 90°", required: false, angle: -90, hint: "Başınızı tamamen sola çevirin." },
-  { id: "alt", title: "Alttan (burun altı)", short: "Alttan", required: false, basal: true, hint: "Telefonu çenenizin altına indirip yukarı doğru çekin; burun delikleri görünsün." },
-  { id: "video", title: "Video (5–10 sn)", short: "Video", required: false, video: true, hint: "Başınızı sağdan sola yavaşça çevirin." },
+  { id: "front", title: "Ön", short: "Ön", mode: "photo", required: true, angle: 0, hint: "Yüz kameraya dönük, nötr ifade." },
+  { id: "right45", title: "Sağ 45°", short: "Sağ 45°", mode: "photo", required: true, angle: 45, hint: "Başınızı kendi sağınıza yaklaşık 45° çevirin." },
+  { id: "left45", title: "Sol 45°", short: "Sol 45°", mode: "photo", required: true, angle: -45, hint: "Başınızı kendi solunuza yaklaşık 45° çevirin." },
+  { id: "right90", title: "Sağ 90° (profil)", short: "Sağ 90°", mode: "photo", required: false, angle: 90, hint: "Başınızı tamamen sağa çevirin." },
+  { id: "left90", title: "Sol 90° (profil)", short: "Sol 90°", mode: "photo", required: false, angle: -90, hint: "Başınızı tamamen sola çevirin." },
+  { id: "alt", title: "Alttan (burun altı)", short: "Alttan", mode: "photo", required: false, basal: true, hint: "Telefonu çenenizin altına indirip yukarı doğru çekin; burun delikleri görünsün." },
+  { id: "video", title: "Video (5–10 sn)", short: "Video", mode: "video", required: true, video: true, hint: "Baş bir yanda profilden öbür yanda profile kadar yavaşça dönsün." },
 ];
 export const SLOT_TITLE = Object.fromEntries(SLOTS.map((s) => [s.id, s.title]));
 // Dar yerler (kanıt modu düğmeleri) için kısa etiket.
@@ -105,21 +105,55 @@ function poseIcon(angle) {
 const basalIcon = `<svg viewBox="0 0 80 80" class="pose" aria-hidden="true">${SHOULDERS}${BASAL}${BASAL_CAM}</svg>`;
 const videoIcon = svg(FRONT + VIDEO_ARROW);
 
+const LEAD = {
+  photo: "Ön ve iki çapraz fotoğraftan kişiye özel 3D model. Eşit ışık, nötr ifade, gözlüksüz; yüz kadrajı doldursun.",
+  video: "Başın bir yandan öbür yana döndüğü tek bir videodan kişiye özel 3D model; fotoğraf gerekmez.",
+};
+const MODE_KEY = "upload-mode";
+const CHECK_TIMEOUT_MS = 10000;   // sunucu meşgulse (ısınma, iş) kontrol beklenmez: yükleme engellenmez
+
+// Yükleme: "Fotoğraf" ya da "Video" (iki ayrı iş). Fotoğraf seçilince sunucu ön kontrolü (/api/check_photo):
+// yüz yoksa ya da fotoğraf açıkça başka alanınsa reddedilir (gönder kapalı); ait göründüğü alan boşsa oraya taşınır.
 export class Uploader {
-  constructor({ requiredEl, optionalEl, submitBtn, hintEl, errorsEl, onSubmit }) {
+  constructor({ requiredEl, optionalEl, videoEl, modeBtns, modeSections, leadEl, submitBtn, hintEl, errorsEl, onSubmit }) {
     this.files = {};
     this.els = {};
+    this.rejected = {};               // id → {msg, suggest}
+    this.pending = new Set();         // kontrolü süren alanlar
     this.submitBtn = submitBtn;
     this.hintEl = hintEl;
     this.errorsEl = errorsEl;
-    for (const s of SLOTS) (s.required ? requiredEl : optionalEl).appendChild(this.makeSlot(s));
-    submitBtn.addEventListener("click", () => this.canSubmit() && onSubmit({ ...this.files }));
+    this.modeBtns = [...(modeBtns || [])];
+    this.modeSections = [...(modeSections || [])];
+    this.leadEl = leadEl;
+    for (const s of SLOTS) (s.video ? videoEl : s.required ? requiredEl : optionalEl).appendChild(this.makeSlot(s));
+    for (const b of this.modeBtns) b.addEventListener("click", () => this.setMode(b.dataset.mode));
+    submitBtn.addEventListener("click", () => this.canSubmit() && onSubmit(this.payload(), this.mode));
+    let saved = null;
+    try { saved = localStorage.getItem(MODE_KEY); } catch { /* gizli sekme */ }
+    this.setMode(saved === "video" ? "video" : "photo");
+  }
+
+  setMode(mode) {
+    this.mode = mode === "video" ? "video" : "photo";
+    try { localStorage.setItem(MODE_KEY, this.mode); } catch { /* gizli sekme */ }
+    for (const b of this.modeBtns) b.setAttribute("aria-checked", String(b.dataset.mode === this.mode));
+    for (const el of this.modeSections) el.classList.toggle("hidden", el.dataset.upmode !== this.mode);
+    if (this.leadEl) this.leadEl.textContent = LEAD[this.mode];
     this.refresh();
+  }
+
+  slotsOfMode() { return SLOTS.filter((s) => s.mode === this.mode); }
+
+  payload() {
+    const out = {};
+    for (const s of this.slotsOfMode()) if (this.files[s.id]) out[s.id] = this.files[s.id];
+    return out;
   }
 
   makeSlot(s) {
     const el = document.createElement("div");
-    el.className = "slot" + (s.required ? " required" : "");
+    el.className = "slot" + (s.required ? " required" : "") + (s.video ? " is-video" : "");
     el.dataset.field = s.id;
     el.innerHTML = `
       <div class="slot-head"><span class="slot-title">${s.title}</span>
@@ -127,7 +161,7 @@ export class Uploader {
       <div class="drop" tabindex="0" role="button" aria-label="${s.title} dosyası seç">
         <div class="drop-empty">${s.video ? videoIcon : s.basal ? basalIcon : poseIcon(s.angle)}
           <span>Sürükleyip bırakın<br/>ya da tıklayın</span></div>
-        <div class="drop-full hidden"><img alt="${s.title} önizleme"/><div class="file-name"></div>
+        <div class="drop-full hidden"><img alt="${s.title} önizleme"/>${s.video ? `<video muted playsinline loop preload="metadata" class="hidden"></video>` : ""}<div class="file-name"></div>
           <button type="button" class="remove" title="Kaldır" aria-label="Kaldır">✕</button></div>
       </div>
       <div class="slot-checks hidden" aria-live="polite"></div>
@@ -150,6 +184,7 @@ export class Uploader {
   }
 
   // Toplu seçim: dosya adından alan tahmini. Eşleşmeyenler elle bırakılır (yanlış alana koymaktansa).
+  // Yalnız video seçildiyse Video moduna, yalnız fotoğraf seçildiyse Fotoğraf moduna geçer.
   assignMany(files) {
     const assigned = [], unmatched = [], used = new Set();
     for (const f of files) {
@@ -159,6 +194,9 @@ export class Uploader {
       this.setFile(SLOTS.find((s) => s.id === id), f);
       assigned.push(`${SLOT_TITLE[id]} ← ${f.name}`);
     }
+    const vid = used.has("video"), photo = [...used].some((id) => id !== "video");
+    if (vid && !photo) this.setMode("video");
+    else if (photo && !vid) this.setMode("photo");
     return { assigned, unmatched };
   }
 
@@ -169,6 +207,7 @@ export class Uploader {
     if (!okType) return this.setError(s.id, s.video ? "Bu bir video dosyası değil (MP4 ya da MOV yükleyin)." : "Bu bir fotoğraf değil (JPG, PNG ya da HEIC yükleyin).");
     if (file.size > limit * 1024 * 1024) return this.setError(s.id, `Dosya çok büyük (en fazla ${limit} MB).`);
     this.files[s.id] = file;
+    delete this.rejected[s.id];
     this.setError(s.id, null);
     const el = this.els[s.id];
     el.querySelector(".drop-empty").classList.add("hidden");
@@ -176,40 +215,111 @@ export class Uploader {
     const img = el.querySelector("img"), name = el.querySelector(".file-name");
     name.textContent = `${file.name} · ${(file.size / 1048576).toFixed(1).replace(".", ",")} MB`;
     if (img.src) URL.revokeObjectURL(img.src);
-    if (s.video) { img.classList.add("hidden"); }
-    else {
+    if (s.video) {
+      img.classList.add("hidden");
+      this.previewVideo(s.id, file);
+    } else {
       img.classList.remove("hidden");
       img.onerror = () => img.classList.add("hidden"); // HEIC tarayıcıda açılmayabilir: dosya adı yeter
       img.src = URL.createObjectURL(file);
     }
     el.classList.add("filled");
-    this.refresh();
     if (!s.video) this.runCheck(s.id, file);
+    this.refresh();
   }
 
-  // Sunucuda ön kontrol: rozetler (✓ / ⚠) ve pipeline'ın vereceği uyarıların aynısı. Engellemez, yalnız bilgi.
+  // Video: tarayıcı çözebiliyorsa önizleme ve süre (HEVC .mov Windows'ta açılmayabilir: yalnız ad kalır)
+  previewVideo(id, file) {
+    const el = this.els[id], v = el.querySelector("video"), box = el.querySelector(".slot-checks");
+    if (!v) return;
+    if (v.src) URL.revokeObjectURL(v.src);
+    box.innerHTML = ""; box.classList.add("hidden");
+    v.classList.add("hidden");
+    v.onloadedmetadata = () => {
+      if (this.files[id] !== file) return;
+      v.classList.remove("hidden");
+      v.play().catch(() => {});
+      const d = v.duration;
+      if (!Number.isFinite(d)) return;
+      const chips = [`<span class="chk ${d >= 3 ? "ok" : "bad"}">${d >= 3 ? "✓" : "⚠"} ${d.toFixed(1).replace(".", ",")} sn</span>`];
+      if (d < 3) chips.push(`<span class="chk bad">Çok kısa: baş iki yana dönmeli</span>`);
+      if (d > 20) chips.push(`<span class="chk bad">Yalnız ilk 20 sn kullanılır</span>`);
+      box.innerHTML = chips.join("");
+      box.classList.remove("hidden");
+    };
+    v.onerror = () => v.classList.add("hidden");
+    v.src = URL.createObjectURL(file);
+  }
+
+  // Sunucuda ön kontrol: rozetler (✓ / ⚠), pipeline'ın vereceği uyarılar ve red (yüz yok, açı başka alanın).
   async runCheck(id, file) {
     const box = this.els[id].querySelector(".slot-checks");
     this.checkAbort?.[id]?.abort();
-    (this.checkAbort ||= {})[id] = new AbortController();
+    const ctl = new AbortController();
+    (this.checkAbort ||= {})[id] = ctl;
+    const timer = setTimeout(() => ctl.abort(), CHECK_TIMEOUT_MS);
+    this.pending.add(id);
+    this.refresh();
     box.innerHTML = `<span class="chk wait">Kontrol ediliyor…</span>`;
     box.classList.remove("hidden");
-    const r = await checkPhoto(id, file, this.checkAbort[id].signal);
+    const r = await checkPhoto(id, file, ctl.signal);
+    clearTimeout(timer);
     if (this.files[id] !== file) return;                 // bu arada değişti / kaldırıldı
-    if (!r) { box.classList.add("hidden"); box.innerHTML = ""; return; }
+    this.pending.delete(id);
+    if (!r) { box.classList.add("hidden"); box.innerHTML = ""; this.refresh(); return; }
+    if (r.reject && this.relocate(id, file, r)) return;
     const esc = (t) => String(t).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]);
     box.innerHTML = r.checks.map((c) => `<span class="chk ${c.ok ? "ok" : "bad"}">${c.ok ? "✓" : "⚠"} ${esc(c.label)}</span>`).join("")
-      + (r.warnings.length ? `<ul class="chk-warn">${r.warnings.map((w) => `<li>${esc(w.replace(/^[^:]+ fotoğraf(ta|)\s*/, (m) => m))}</li>`).join("")}</ul>` : "");
+      + (r.warnings.length ? `<ul class="chk-warn">${r.warnings.map((w) => `<li>${esc(w)}</li>`).join("")}</ul>` : "");
+    if (r.reject) {
+      this.rejected[id] = { msg: r.reject, suggest: r.suggest };
+      const where = r.suggest && r.suggest !== id ? ` ${SLOT_TITLE[r.suggest]} alanına koyun.` : " Başka bir fotoğraf seçin.";
+      this.setError(id, `Reddedildi: ${r.reject}${where}`);
+    }
+    this.refresh();
+  }
+
+  // Reddedilen fotoğraf başka alana aitse: o alan boşsa oraya taşı; o alandaki fotoğraf da buraya aitse yer değiştir.
+  relocate(id, file, r) {
+    const to = r.suggest;
+    if (!to || to === id || !this.els[to]) return false;
+    const toSlot = SLOTS.find((s) => s.id === to), fromSlot = SLOTS.find((s) => s.id === id);
+    const other = this.files[to];
+    if (!other) {
+      this.clearFile(id);
+      this.setFile(toSlot, file);
+      this.setNote(to, `${SLOT_TITLE[id]} alanından buraya taşındı.`);
+      return true;
+    }
+    if (this.rejected[to]?.suggest === id) {
+      this.clearFile(id); this.clearFile(to);
+      this.setFile(toSlot, file); this.setFile(fromSlot, other);
+      this.setNote(to, `${SLOT_TITLE[id]} ile yer değiştirdi.`);
+      this.setNote(id, `${SLOT_TITLE[to]} ile yer değiştirdi.`);
+      return true;
+    }
+    return false;
+  }
+
+  setNote(id, msg) {
+    const p = this.els[id]?.querySelector(".slot-hint");
+    if (p) { p.textContent = msg; p.classList.add("note"); }
   }
 
   clearFile(id) {
     delete this.files[id];
+    delete this.rejected[id];
+    this.pending.delete(id);
     this.checkAbort?.[id]?.abort();
     const el = this.els[id];
     el.querySelector(".slot-checks").classList.add("hidden");
     el.querySelector(".slot-checks").innerHTML = "";
     el.querySelector(".drop-empty").classList.remove("hidden");
     el.querySelector(".drop-full").classList.add("hidden");
+    const v = el.querySelector("video");
+    if (v) { v.pause(); v.removeAttribute("src"); v.load(); v.classList.add("hidden"); }
+    const hint = el.querySelector(".slot-hint");
+    hint.textContent = SLOTS.find((s) => s.id === id).hint; hint.classList.remove("note");
     el.classList.remove("filled");
     this.setError(id, null);
     this.refresh();
@@ -230,15 +340,23 @@ export class Uploader {
   }
 
   missing() {
-    return SLOTS.filter((s) => s.required && !this.files[s.id]).map((s) => s.title);
+    return this.slotsOfMode().filter((s) => s.required && !this.files[s.id]).map((s) => s.title);
   }
 
-  canSubmit() { return this.missing().length === 0; }
+  bad() {
+    return this.slotsOfMode().filter((s) => this.files[s.id] && this.rejected[s.id]).map((s) => s.title);
+  }
+
+  checking() { return this.slotsOfMode().some((s) => this.files[s.id] && this.pending.has(s.id)); }
+
+  canSubmit() { return this.missing().length === 0 && this.bad().length === 0 && !this.checking(); }
 
   refresh() {
-    const m = this.missing();
-    this.submitBtn.disabled = m.length > 0;
-    this.hintEl.textContent = m.length ? `Eksik: ${m.join(", ")}` : "Hazır.";
+    const m = this.missing(), b = this.bad();
+    this.submitBtn.disabled = !this.canSubmit();
+    this.hintEl.textContent = b.length ? `Uygun olmayan fotoğraf: ${b.join(", ")}`
+      : m.length ? (this.mode === "video" ? "Bir video ekleyin." : `Eksik: ${m.join(", ")}`)
+      : this.checking() ? "Fotoğraflar kontrol ediliyor…" : "Hazır.";
     this.errorsEl.classList.add("hidden");
   }
 }

@@ -69,6 +69,15 @@ FACE_MIN_FRAC = 0.18      # yüz yüksekliği / görüntü yüksekliği
 EXPR_MAX = 0.4            # mouthSmile*, jawOpen
 YAW_TOL_FRONT = 20.0
 YAW_MIN_45, YAW_MAX_45 = 15.0, 70.0
+# Red (reject_reason): fotoğraf belirgin biçimde başka alanın ya da yüz / kişi yok. Yükleme ön kontrolü dosyayı
+# reddeder, pipeline durur (zorunlu görüş) ya da görüşü atar (isteğe bağlı). Eşikler ekip ve arşiv setlerinde:
+# ön alanında bundan dönük yüz: 45° fotoğrafı (ekip + arşiv setleri: ön ≤ 3°, gerçek 45° 17-47°). Bundan aşağı
+# eğik yüz: alttan fotoğrafı (ön -13…+8°, alttan -38…-45°)
+REJECT_FRONT_YAW, REJECT_FRONT_PITCH = 13.0, -25.0
+# 90° alanında önden fotoğraf: yüz derisi ağırlık merkezinin baş merkezine uzaklığı / baş genişliği (face_turn) önden
+# ≤ 0.015, 45° 0.027-0.086, profil 0.146-0.201. MediaPipe gerçek profilde bazen saçma yüz bulur (yaw -22°), yarı
+# profiller (FEI "90°", yaw 36-56°) pipeline'da desteklenir: ikisi de reddedilmesin diye iki koşul birlikte aranır.
+REJECT_PROFILE_TURN, REJECT_PROFILE_YAW = 0.035, 20.0
 # ±90° görüşte MediaPipe landmark'ı kullanılmaz: görünmeyen yarım yüzü uydurur ve gerçek profilde yaw'ı ~50° okur.
 # Eski kural (yaw ≥ 55° ise kullan) eşiğin tam sınırındaydı: aynı profil JPEG yeniden sıkıştırılınca landmark yoluna
 # geçiyor, 90° kamera sınırı da uygulanmıyordu (Salih EXIF'siz: burun farkı 0.63 mm, siluet 1.6 mm; hep profil
@@ -211,6 +220,8 @@ class ViewData:
     kind: str = "photo"                                  # "photo" ya da "video" (videodan seçilen kare, bkz. video.py)
     weight: float = 1.0                                  # fit'te görüşün kayıp ağırlığı (video kareleri daha düşük)
     label: str = ""                                      # arayüz etiketi (video kareleri: "Video sağ 22°")
+    mp_yaw: float | None = None                          # MediaPipe yaw'ı (±90° görüşlerde de; landmark'lar orada atılır)
+    face_turn: float | None = None                       # ±90°: yüz derisinin başa göre kayması (REJECT_PROFILE_TURN)
 
     @property
     def f(self) -> float:
@@ -219,6 +230,37 @@ class ViewData:
     @property
     def lmk_ok(self) -> bool:
         return self.landmarks is not None
+
+
+def reject_reason(vd: ViewData) -> tuple[str, str | None] | None:
+    """Fotoğraf bu alana ait değilse (kısa neden, ait göründüğü alan ya da None), değilse None.
+
+    Yalnız kesin durumlar: yüz / kişi yok, açı açıkça başka alanın. Bulanıklık, küçük yüz, ifade uyarı olarak kalır.
+    Yükleme ön kontrolü (server /api/check_photo) ve Preprocessor.run aynı kuralı kullanır."""
+    n = vd.name
+    if n.endswith("90"):
+        if vd.profile is None or not np.isfinite(vd.profile).any():
+            return "Bu fotoğrafta kişi bulunamadı.", None
+        if (vd.mp_yaw is not None and abs(vd.mp_yaw) < REJECT_PROFILE_YAW
+                and vd.face_turn is not None and vd.face_turn < REJECT_PROFILE_TURN):
+            return "Bu fotoğraf profil değil, yüz kameraya dönük.", "front"
+        return None
+    if not vd.lmk_ok:
+        return "Bu fotoğrafta yüz bulunamadı.", None
+    side = lambda y: "right45" if y > 0 else "left45"
+    if n == "front" and abs(vd.yaw) > REJECT_FRONT_YAW:
+        return f"Bu fotoğraf önden değil, baş yaklaşık {abs(vd.yaw):.0f}° dönük.", side(vd.yaw)
+    if n == "front" and vd.pitch < REJECT_FRONT_PITCH:
+        return "Bu fotoğraf alttan çekilmiş görünüyor, önden değil.", "alt"
+    if n.endswith("45"):
+        if abs(vd.yaw) < YAW_MIN_45:
+            return "Baş dönük değil, bu fotoğraf önden çekilmiş görünüyor.", "front"
+        if vd.yaw * (1 if n == "right45" else -1) < 0:
+            return f"Bu fotoğraf {VIEW_TR[side(vd.yaw)]} gibi görünüyor.", side(vd.yaw)
+    if n == "alt" and vd.pitch is not None and vd.pitch > ALT_PITCH_MAX:
+        return ("Bu fotoğraf alttan çekilmemiş, burun delikleri görünmüyor.",
+                "front" if abs(vd.yaw) <= REJECT_FRONT_YAW else None)
+    return None
 
 
 @dataclass
@@ -380,8 +422,12 @@ class Preprocessor:
         self.mp_embedded_nose = fl.lmk_mp_index[fl.lmk_is_nose]
 
     # --------------------------------------------------------------- tek görüş
-    def process_view(self, name: str, path: str | Path) -> ViewData:
+    def process_view(self, name: str, path: str | Path, f_rel: float | None = None) -> ViewData:
+        """f_rel: videodan çıkarılmış kare (EXIF yok): odak = f_rel · uzun kenar (bkz. video.VIDEO_F_REL)."""
         img, f = load_image(path)
+        if f_rel is not None:
+            return self.process_array(name, img, f_rel * max(img.shape[:2]), source=str(path),
+                                      focal_src="video", focal_exif=False)
         H, W = img.shape[:2]
         K = np.array([[f, 0, W / 2], [0, f, H / 2], [0, 0, 1]], dtype=np.float64)
         vd = ViewData(name=name, image=img, K=K, source=str(path))
@@ -407,17 +453,9 @@ class Preprocessor:
         # video karesi (video.py) yalnız landmark için fit'e girer: segmentasyon (iki geçiş, ~0.3 sn) atlanır, maskeler
         # landmark zarfından (doku, profil, kulak ve saç adımları video karelerini kullanmaz)
         light = vd.kind == "video"
-        # segmentasyon: önce tüm görüntü, sonra baş bölgesi kırpılıp tekrar (model 256x256 çalışır; kırpınca
-        # etkin çözünürlük 2-4 kat artar, profil kenarı ~2 mm yerine ~0.5-1 mm hassasiyete iner)
         if not light:
-            cat = self._segment(img)
-            cat = self._refine_head(img, cat)
-            person = _largest_component(np.where(cat != SEG_BG, 255, 0).astype(np.uint8))
-            head = np.where(np.isin(cat, (SEG_HAIR, SEG_FACE)) & (person > 0), 255, 0).astype(np.uint8)
-            head = _largest_component(head) if head.any() else head
-            face_skin = np.where((cat == SEG_FACE) & (person > 0), 255, 0).astype(np.uint8)
+            person, head, face_skin, vd.seg = self.masks(img)
             vd.person_mask, vd.head_mask = person, head
-            vd.seg = np.where(person > 0, cat, SEG_BG).astype(np.uint8)   # arkadaki başka kişiler atılır
 
         # landmark
         res = self.landmarker.detect(mp_img)
@@ -428,6 +466,7 @@ class Preprocessor:
             Rmp = M[:3, :3] / np.linalg.norm(M[:3, :3], axis=0)   # olası ölçeği at
             yaw = float(np.degrees(np.arctan2(Rmp[2, 0], Rmp[0, 0])))
             pitch = float(np.degrees(np.arcsin(np.clip(-Rmp[1, 2], -1, 1))))
+            vd.mp_yaw = yaw
             reliable = not name.endswith("90")
             if reliable:
                 vd.landmarks = L
@@ -454,6 +493,9 @@ class Preprocessor:
 
         # profil (±90°): satır başına kişi maskesinin burun yönündeki en dış x'i + burun noktaları
         if name.endswith("90") and head.any():
+            if face_skin.any():
+                xs = np.nonzero(head)[1]
+                vd.face_turn = float(abs(np.nonzero(face_skin)[1].mean() - xs.mean()) / max(1, xs.max() - xs.min()))
             vd.facing_left = self._facing_left(name, face_skin, head)
             vd.profile = self._profile(person, head, vd.facing_left)
             vd.profile_points = _profile_points(vd.profile, face_skin, vd.facing_left)
@@ -468,6 +510,20 @@ class Preprocessor:
         vd.face_mask = np.maximum(face_skin, nose)
 
         self._quality(vd, face_skin)
+
+    def masks(self, img: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Kişi, baş (saç ∪ yüz), yüz derisi maskeleri (uint8 0/255) ve kişi dışı arka plan sayılan sınıf haritası.
+
+        Segmentasyon önce tüm görüntüde, sonra baş bölgesi kırpılıp tekrar (model 256x256 çalışır; kırpınca etkin
+        çözünürlük 2-4 kat artar, profil kenarı ~2 mm yerine ~0.5-1 mm hassasiyete iner)."""
+        cat = self._segment(img)
+        cat = self._refine_head(img, cat)
+        person = _largest_component(np.where(cat != SEG_BG, 255, 0).astype(np.uint8))
+        head = np.where(np.isin(cat, (SEG_HAIR, SEG_FACE)) & (person > 0), 255, 0).astype(np.uint8)
+        head = _largest_component(head) if head.any() else head
+        face_skin = np.where((cat == SEG_FACE) & (person > 0), 255, 0).astype(np.uint8)
+        seg = np.where(person > 0, cat, SEG_BG).astype(np.uint8)   # arkadaki başka kişiler atılır
+        return person, head, face_skin, seg
 
     def _segment(self, img: np.ndarray) -> np.ndarray:
         h, w = img.shape[:2]
@@ -567,8 +623,15 @@ class Preprocessor:
                 vd.warnings.append(f"{tr} fotoğrafta baş fazla dönük (yaklaşık {a:.0f}°, beklenen 45°).")
 
     # ------------------------------------------------------------ tüm görüşler
-    def run(self, images: dict[str, str | Path]) -> PreprocessResult:
-        views = {n: self.process_view(n, p) for n, p in images.items() if n in VIEW_YAW or n in EXTRA_VIEWS}
+    def run(self, images: dict[str, str | Path], video_f_rel: float | None = None) -> PreprocessResult:
+        """video_f_rel: görüntüler videodan çıkarılmış kareler (video.extract_views). Odak bu oranla alınır; görüş
+        başına "… fotoğrafta" uyarıları yazılmaz (kareler zaten açı, netlik ve ifadeye göre seçildi, video.py kendi
+        uyarılarını verir)."""
+        views = {n: self.process_view(n, p, f_rel=video_f_rel)
+                 for n, p in images.items() if n in VIEW_YAW or n in EXTRA_VIEWS}
+        if video_f_rel is not None:
+            for v in views.values():
+                v.warnings = []
         warnings: list[str] = []
         _fix_labels(views, warnings)
         main = {n: v for n, v in views.items() if n not in EXTRA_VIEWS}   # alttan: odak ortak ölçekle, uyarı gereksiz
@@ -585,12 +648,27 @@ class Preprocessor:
                             "alındı, yüz genişliği birkaç mm sapabilir.")
         for v in views.values():
             warnings.extend(v.warnings)
+        # uygunsuz fotoğraf (yükleme ön kontrolüyle aynı kural): zorunluysa iş durur, isteğe bağlıysa kullanılmaz.
+        # Videodan seçilen kareler zaten açıya göre seçildi (ve MediaPipe gerçek profilde saçma yüz bulabiliyor).
+        rejected = []
+        if video_f_rel is None:
+            for n in list(views):
+                why = reject_reason(views[n])
+                if why is None:
+                    continue
+                if n in REQUIRED:
+                    rejected.append(f"{VIEW_TR[n]}: {why[0]}")
+                else:
+                    warnings.append(f"{VIEW_TR[n]} fotoğrafı kullanılmadı: {why[0]}")
+                    del views[n]
         fatal = None
         missing = [VIEW_TR[n] for n in REQUIRED if n not in views]
         if missing:
             fatal = "Eksik fotoğraf: " + ", ".join(missing) + "."
         elif not views["front"].lmk_ok:
             fatal = "Ön fotoğrafta yüz bulunamadı. Yüzün kadrajın büyük bölümünü kapladığı, iyi ışıklı bir fotoğraf yükleyin."
+        elif rejected:
+            fatal = "Uygun olmayan fotoğraf. " + " ".join(rejected)
         return PreprocessResult(views=views, warnings=warnings, fatal=fatal)
 
 

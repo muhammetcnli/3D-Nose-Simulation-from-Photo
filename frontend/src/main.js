@@ -30,19 +30,23 @@ const state = { jobId: null, glb: null, toolsJson: null, report: null, panel: nu
 const uploader = new Uploader({
   requiredEl: $("slots-required"),
   optionalEl: $("slots-optional"),
+  videoEl: $("slots-video"),
+  modeBtns: document.querySelectorAll(".mode-pick [data-mode]"),
+  modeSections: document.querySelectorAll("[data-upmode]"),
+  leadEl: $("upload-lead"),
   submitBtn: $("btn-submit"),
   hintEl: $("submit-hint"),
   errorsEl: $("upload-errors"),
   onSubmit: start,
 });
 
-async function start(files) {
+async function start(files, mode) {
   const t0 = performance.now(); // jüri süreyi yüklemeden itibaren ölçer
   watcher.stop();
   $("btn-submit").disabled = true;
   try {
     showProgress();
-    const { job_id } = await createJob(files);
+    const { job_id } = await createJob(files, mode);
     await follow(job_id, t0);
   } catch (err) {
     if (err.fields || err.status === 400) {
@@ -198,6 +202,7 @@ function accuracyText(report) {
 function sourcesText(report) {
   const photos = (report?.views || []).filter((v) => !String(v.name).startsWith("video")).length;
   const vid = (report?.video?.selected || []).length;
+  if (report?.video?.mode === "video") return `Video (${photos + vid} kare)`;
   return photos ? `${photos} fotoğraf${vid ? ` + video (${vid} kare)` : ""}` : null;
 }
 

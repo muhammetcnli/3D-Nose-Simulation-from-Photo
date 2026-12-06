@@ -29,8 +29,8 @@
           <div id="sys-status" class="msg-box hidden"></div>
 
           <div class="upload-hero">
-            <h1>Üç fotoğraftan 3D burun</h1>
-            <p class="lead">Ön ve iki çapraz fotoğraftan kişiye özel 3D model. Eşit ışık, nötr ifade, gözlüksüz; yüz kadrajı doldursun.</p>
+            <h1>Fotoğraftan ya da videodan 3D burun</h1>
+            <p class="lead" id="upload-lead">Ön ve iki çapraz fotoğraftan kişiye özel 3D model. Eşit ışık, nötr ifade, gözlüksüz; yüz kadrajı doldursun.</p>
             <div class="hero-actions">
               <button id="btn-bulk" class="quiet" type="button" title="Birden çok dosya seçin; adlarına göre alanlara yerleşir">
                 <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
@@ -44,15 +44,41 @@
             </div>
           </div>
 
+          <div class="mode-pick" role="radiogroup" aria-label="Yükleme türü">
+            <button type="button" role="radio" data-mode="photo" aria-checked="true">
+              <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="18" height="14" rx="2.5"/><circle cx="12" cy="13" r="3.6"/><path d="M8.5 6l1.6-2.5h3.8L15.5 6"/></svg>
+              <span><b>Fotoğraf</b><small>Ön ve iki çapraz zorunlu; profil ve alttan isteğe bağlı</small></span>
+            </button>
+            <button type="button" role="radio" data-mode="video" aria-checked="false">
+              <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="6" width="13.5" height="12" rx="2.5"/><path d="M16 10.5l5.5-3v9l-5.5-3z"/></svg>
+              <span><b>Video</b><small>Tek video yeterli, fotoğraf gerekmez</small></span>
+            </button>
+          </div>
+
           <div id="bulk-report" class="msg-box warn hidden"></div>
 
-          <div class="slots slots-required" id="slots-required"></div>
+          <div data-upmode="photo">
+            <div class="slots slots-required" id="slots-required"></div>
 
-          <section class="optional" aria-labelledby="optional-title">
-            <h2 class="optional-title" id="optional-title">Profil fotoğrafları ve video <span class="muted">isteğe bağlı</span></h2>
-            <p class="hint">Burnun ve kafa şeklinin doğruluğunu artırır.</p>
-            <div class="slots slots-optional" id="slots-optional"></div>
-          </section>
+            <section class="optional" aria-labelledby="optional-title">
+              <h2 class="optional-title" id="optional-title">Profil ve alttan fotoğraflar <span class="muted">isteğe bağlı</span></h2>
+              <p class="hint">Burnun ve kafa şeklinin doğruluğunu artırır.</p>
+              <div class="slots slots-optional" id="slots-optional"></div>
+            </section>
+          </div>
+
+          <div class="video-mode hidden" data-upmode="video">
+            <div class="slots slots-video" id="slots-video"></div>
+            <section class="video-guide" aria-labelledby="video-guide-title">
+              <h2 class="optional-title" id="video-guide-title">Nasıl çekilir</h2>
+              <ol>
+                <li>Telefonu yüz hizasında, kol mesafesinde sabit tutun; yüz kadrajın büyük kısmını kaplasın.</li>
+                <li>Kişi başını bir yanda profilden başlatıp kameraya düz bakarak öbür yanda profile kadar yavaşça çevirsin.</li>
+                <li>5–10 saniye yeterli. Eşit ışık, nötr ifade, gözlüksüz.</li>
+              </ol>
+              <p class="hint">Ön, çapraz ve profil kareleri videodan kendiliğinden seçilir. Videoda baş iki yana da en az 45° dönmezse model kurulamaz.</p>
+            </section>
+          </div>
 
           <div id="upload-errors" class="msg-box error hidden"></div>
 
@@ -60,7 +86,7 @@
             <button id="btn-submit" class="primary big" type="button" disabled>3D modeli oluştur</button>
             <span id="submit-hint" class="hint">Önce üç zorunlu fotoğrafı ekleyin.</span>
           </div>
-          <p class="privacy">Fotoğraflar yalnızca bu bilgisayarda işlenir, internete gönderilmez ve model oluşturulduktan sonra silinir.</p>
+          <p class="privacy">Fotoğraf ve videolar yalnızca bu bilgisayarda işlenir, internete gönderilmez ve model oluşturulduktan sonra silinir.</p>
         </div>
       </section>
 
@@ -73,7 +99,7 @@
           <ol class="steps" id="progress-steps"></ol>
           <div id="progress-warnings" class="msg-box warn hidden"></div>
           <div id="progress-error" class="msg-box error hidden"></div>
-          <button id="btn-retry" class="primary hidden" type="button">Fotoğraflara geri dön</button>
+          <button id="btn-retry" class="primary hidden" type="button">Yüklemeye geri dön</button>
         </div>
       </section>
 

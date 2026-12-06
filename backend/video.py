@@ -1,4 +1,13 @@
-"""Video (F13, isteğe bağlı): baş sağdan sola dönerken çekilmiş 5-10 sn video → fit'e ek landmark görüşleri.
+"""Video (F13): baş bir yandan öbür yana dönerken çekilmiş 5-10 sn video. İki kullanım:
+
+1) Yalnız video (fotoğraf yok; arayüzde "Video" seçimi): extract_views videodan ön, sağ / sol 45° ve bulunursa iki
+   profil karesini seçer, tam çözünürlükte JPEG yazar; pipeline bunları fotoğraf gibi işler (segmentasyon, fit,
+   burun, doku). Ön ya da 45° karelerden biri bulunamazsa VideoError: iş kullanıcıya okunur mesajla durur.
+2) Her iki durumda da ara açılardan birkaç kare fit'e ek landmark görüşü olarak girer (select_frames, aşağıda).
+
+    dec = decode("video.mp4", keep_full=True)
+    paths, warnings = extract_views(pre, dec, tmp_dir)               # yalnız video
+    frames, info = select_frames(pre, dec, views)                    # ara açı kareleri
 
 Fotoğraflar 0°, ±45° ve ±90°'yi verir; arada kalan açılarda yanak ve burun sırtı hattı yalnız komşu iki görüşten
 kestiriliyor. Videodan bu ara açılarda (BANDS) birer net kare seçilir, ön işlemden hafif yoldan geçer (MediaPipe
@@ -26,6 +35,9 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from backend.preprocess import (DEFAULT_F35_MM, FACE_MIN_FRAC, VIEW_TR, YAW_MIN_45, YAW_TOL_FRONT,
+                                Preprocessor)
+
 VIDEO_EXTS = (".mp4", ".mov", ".m4v", ".webm")
 SAMPLES = 40               # eşit aralıklı taranan kare sayısı (60 fps 7 sn'de her ~10. kare)
 MAX_SECONDS = 20.0         # daha uzun videoda yalnız baştaki bu kadarı taranır (süre sınırı)
@@ -43,6 +55,25 @@ HW_DECODE = True           # donanımlı çözme (D3D11 / VAAPI …) varsa: işl
 ROTATIONS = (None, cv2.ROTATE_90_CLOCKWISE, cv2.ROTATE_90_COUNTERCLOCKWISE, cv2.ROTATE_180)
 ROT_TR = {None: 0, cv2.ROTATE_90_CLOCKWISE: 90, cv2.ROTATE_90_COUNTERCLOCKWISE: 270, cv2.ROTATE_180: 180}
 SIDE_TR = {"r": "sağ", "l": "sol"}
+
+# ---- yalnız video: ana görüşlerin seçimi (extract_views). Açılar MediaPipe derecesi.
+FRONT_YAW_MAX = 12.0       # ön kare adayları (yetmezse fotoğraf kontrolündeki YAW_TOL_FRONT)
+# 45° hedefi: ekip fotoğraflarında gerçek 45° MediaPipe'ta 29-47° okunuyor (ortalama ~40)
+YAW_45, YAW_45_MIN, YAW_45_MAX = 40.0, 28.0, 55.0
+PROFILE_NEIGHBOR = 45.0    # yüzsüz kare, zaman sırasında yüzlü komşuları hep bu yanda ve bu kadar dönükse profil adayı
+PROFILE_MIN = 55.0         # yüzsüz aday yoksa: yüzü bulunan en dönük kare bundan dönükse profil adayı (yarı profil
+                           # kuralı, pipeline.SEMI_RATIO_MIN, profil mi yarı profil mi oturtulacağına karar verir)
+PROFILE_PROBE = 6          # yan başına segmentasyonla bakılan en çok yüzsüz aday
+PROFILE_HEAD_MIN = 0.02    # yüzsüz adayda baş maskesi görüntünün en az bu oranı (kişi kadrajda)
+FULL_JPEG_Q = 95           # tam çözünürlüklü kareler bellekte bu kalitede JPEG (4K'da kare başı ~1 MB, ~22 ms)
+# Odak / uzun kenar: video EXIF taşımaz. Telefon videoyu sensörün uzun kenarı boyunca kaydeder (üstteki odak notu):
+# oran, ana kameranın 4:3 fotoğraftaki oranı (DEFAULT_F35_MM; 4:3'te köşegen = 1.25 · uzun kenar, 35 mm köşegeni
+# 43.27 mm). Fit'teki ortak log_f görüşlerle birlikte ölçekler.
+VIDEO_F_REL = DEFAULT_F35_MM * 1.25 / 43.27
+
+
+class VideoError(RuntimeError):
+    """Video tek başına kullanılamıyor (yalnız video yüklendiğinde iş durur): kullanıcıya gösterilecek mesaj."""
 
 
 def _pose(pre, rgb: np.ndarray):
@@ -80,13 +111,17 @@ def _resize(img: np.ndarray, side: int) -> np.ndarray:
     return cv2.resize(img, None, fx=s, fy=s, interpolation=cv2.INTER_AREA) if s < 1 else img
 
 
-def decode(path: str | Path) -> dict:
+def decode(path: str | Path, keep_full: bool = False) -> dict:
     """Videodan eşit aralıklı SAMPLES kare: {"frames": [(kare no, RGB uzun kenar FRAME_SIDE)], fps, ...}.
 
     H.264 kareleri sırayla çözülmek zorunda (atlama da ara kareleri çözer): 4K 60 fps 7 sn ~2 sn sürüyor. Bu yüzden
-    start() ile fotoğrafların ön işlemesiyle paralel çalışır (OpenCV çözerken GIL'i bırakır)."""
+    start() ile fotoğrafların ön işlemesiyle paralel çalışır (OpenCV çözerken GIL'i bırakır).
+    keep_full (yalnız video): örnek karelerin tam çözünürlüklü hali de "full"da {kare no: JPEG baytları} (döndürülmemiş).
+    Seçilen kareler için ikinci bir çözme geçişi gerekmez; 40 ham 4K kare (~1 GB) yerine ~40 MB."""
     t0 = time.perf_counter()
     out: dict = {"file": Path(path).name, "frames": []}
+    if keep_full:
+        out["full"] = {}
     cap = None
     if HW_DECODE:
         try:
@@ -116,6 +151,10 @@ def decode(path: str | Path) -> dict:
             ok, bgr = cap.retrieve()
             if ok and bgr is not None:
                 out["frames"].append((i, cv2.cvtColor(_resize(bgr, FRAME_SIDE), cv2.COLOR_BGR2RGB)))
+                if keep_full:
+                    enc_ok, buf = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, FULL_JPEG_Q])
+                    if enc_ok:
+                        out["full"][i] = buf.tobytes()
         i += 1
     cap.release()
     if not out["frames"]:
@@ -164,55 +203,206 @@ def _compose(a, b):
     return {v: k for k, v in ROT_TR.items()}[deg]
 
 
-def analyze(pre, dec: dict, right_sign: float = 1.0, front_pitch: float | None = None) -> tuple[dict, list]:
-    """Çözülmüş karelerde MediaPipe; bant başına aday kareler {(yan, bant): [aday]} ve örnek özeti
-    [(kare, yaw, pitch, keskinlik)]. right_sign: right45 fotoğrafının yaw işareti (sağ yan = bu işaretli yaw)."""
+def scan(pre, dec: dict) -> list[dict]:
+    """Çözülmüş karelerde MediaPipe, bir kez (dec["scan"]'de saklanır; extract_views ve select_frames paylaşır).
+    Kare başına {frame, time_s, image (dik RGB), yaw, pitch, sharpness, expr, face_h}; yüz yoksa yaw None."""
+    if "scan" in dec:
+        return dec["scan"]
     fps = dec.get("fps") or 30.0
-    cands: dict = {}
-    samples = []
     rot = _orientation(pre, dec["frames"])
     dec["rotation"] = ROT_TR[rot]
+    out = []
     for i, rgb in dec["frames"]:
         if rot is not None:
             rgb = cv2.rotate(rgb, rot)
+        r = {"frame": i, "time_s": round(i / fps, 2), "image": rgb, "yaw": None}
         p = _pose(pre, rgb)
-        if p is None:
-            samples.append((i, None, None, None))
+        if p is not None:
+            L, yaw, pitch, bs = p
+            r.update(yaw=yaw, pitch=pitch, sharpness=_sharpness(rgb, np.array([L.min(0), L.max(0)])),
+                     expr=max(bs.get("mouthSmileLeft", 0), bs.get("mouthSmileRight", 0), bs.get("jawOpen", 0)),
+                     face_h=float(np.ptp(L[:, 1]) / rgb.shape[0]))
+        out.append(r)
+    dec["scan"] = out
+    return out
+
+
+def _info(dec: dict) -> dict:
+    """Rapora gidecek çözme bilgisi (görüntüler hariç)."""
+    return {k: v for k, v in dec.items() if k not in ("frames", "full", "scan")}
+
+
+def analyze(pre, dec: dict, right_sign: float = 1.0, front_pitch: float | None = None,
+            skip=()) -> tuple[dict, list]:
+    """Bant başına aday kareler {(yan, bant): [aday]} ve örnek özeti [(kare, yaw, pitch, keskinlik)].
+    right_sign: right45 görüşünün yaw işareti (sağ yan = bu işaretli yaw). skip: aday olmayacak kare numaraları
+    (yalnız videoda ana görüş olarak seçilmiş kareler)."""
+    cands: dict = {}
+    samples = []
+    for r in scan(pre, dec):
+        if r["yaw"] is None:
+            samples.append((r["frame"], None, None, None))
             continue
-        L, yaw, pitch, bs = p
-        sharp = _sharpness(rgb, np.array([L.min(0), L.max(0)]))
-        samples.append((i, yaw, pitch, sharp))
-        expr = max(bs.get("mouthSmileLeft", 0), bs.get("mouthSmileRight", 0), bs.get("jawOpen", 0))
+        yaw, pitch, sharp = r["yaw"], r["pitch"], r["sharpness"]
+        samples.append((r["frame"], yaw, pitch, sharp))
+        if r["frame"] in skip:
+            continue
         tilt_ok = front_pitch is None or abs(pitch - front_pitch) <= PITCH_TOL
         side = "r" if yaw * right_sign > 0 else "l"
         for tag, target, lo, hi in BANDS:
-            if not (lo <= abs(yaw) <= hi) or expr > EXPR_MAX or not tilt_ok or sharp < SHARP_MIN:
+            if not (lo <= abs(yaw) <= hi) or r["expr"] > EXPR_MAX or not tilt_ok or sharp < SHARP_MIN:
                 continue
             lst = cands.setdefault((side, tag), [])
-            lst.append({"frame": i, "time_s": round(i / fps, 2), "yaw": yaw, "pitch": pitch, "sharpness": sharp,
-                        "target": target, "image": rgb})
+            lst.append({"frame": r["frame"], "time_s": r["time_s"], "yaw": yaw, "pitch": pitch, "sharpness": sharp,
+                        "target": target, "image": r["image"]})
             mx = max(c["sharpness"] for c in lst)
             lst[:] = [c for c in lst if c["sharpness"] >= SHARP_REL * mx]
     return cands, samples
 
 
+def _pick(cands: list, target: float) -> dict:
+    """Yeterince net adaylar (en netin SHARP_REL katı) arasından |yaw|'ı hedefe en yakın olan."""
+    mx = max(c["sharpness"] for c in cands)
+    return min((c for c in cands if c["sharpness"] >= SHARP_REL * mx), key=lambda c: abs(abs(c["yaw"]) - target))
+
+
+def _profile_frame(pre, recs: list, s: int, used: set) -> dict | None:
+    """s yanının (yaw · s > 0) profil karesi ya da None.
+
+    a) Yüzsüz kareler: MediaPipe gerçek profilde çoğunlukla yüz bulamaz. Zaman sırasında yüzlü komşuları hep bu yanda
+       ve en az PROFILE_NEIGHBOR dönükse aday. Segmentasyonla süzülür: kişi kadrajda, burun beklenen yöne bakıyor,
+       kare net. Seçilen, yüz derisinin başa göre en çok kaydığı (en dönük) kare.
+    b) Böyle kare yoksa yüzü bulunan en dönük kare, |yaw| ≥ PROFILE_MIN ise."""
+    expect_left = s > 0                     # right90 (yaw > 0): burun görüntünün solunda (preprocess._facing_left)
+    name = "right90" if s > 0 else "left90"
+    face_k = [k for k, r in enumerate(recs) if r["yaw"] is not None]
+    cands = []
+    for k, r in enumerate(recs):
+        if r["yaw"] is not None or r["frame"] in used:
+            continue
+        nb = [recs[j]["yaw"] * s for j in (max((j for j in face_k if j < k), default=None),
+                                           min((j for j in face_k if j > k), default=None)) if j is not None]
+        if nb and min(nb) >= PROFILE_NEIGHBOR:
+            cands.append(r)
+    if len(cands) > PROFILE_PROBE:
+        cands = [cands[int(round(t))] for t in np.linspace(0, len(cands) - 1, PROFILE_PROBE)]
+    ok = []
+    for r in cands:
+        img = r["image"]
+        _, head, face, _ = pre.masks(img)
+        if (head > 0).sum() < PROFILE_HEAD_MIN * head.size or (face > 0).sum() < 100:
+            continue
+        if Preprocessor._facing_left(name, face, head) != expect_left:
+            continue
+        ys, xs = np.nonzero(head)
+        sharp = _sharpness(img, np.array([[xs.min(), ys.min()], [xs.max(), ys.max()]], dtype=np.float64))
+        if sharp < SHARP_MIN:
+            continue
+        turn = abs(float(np.nonzero(face)[1].mean()) - float(xs.mean())) / max(1, int(xs.max() - xs.min()))
+        ok.append({**r, "sharpness": sharp, "turn": turn})
+    if ok:
+        mx = max(c["sharpness"] for c in ok)
+        return max((c for c in ok if c["sharpness"] >= SHARP_REL * mx), key=lambda c: c["turn"])
+    det = [r for r in recs if r["yaw"] is not None and r["yaw"] * s >= PROFILE_MIN and r["frame"] not in used
+           and r["sharpness"] >= SHARP_MIN]
+    if det:
+        mx = max(c["sharpness"] for c in det)
+        return max((c for c in det if c["sharpness"] >= SHARP_REL * mx), key=lambda c: abs(c["yaw"]))
+    return None
+
+
+def extract_views(pre, dec: dict, out_dir: str | Path) -> tuple[dict, list]:
+    """Yalnız video: ön, sağ / sol 45° ve bulunursa profil karelerini seçip tam çözünürlükte out_dir/<ad>.jpg yazar.
+
+    Dönüş: ({ad: yol}, kullanıcı uyarıları). Ön ya da 45° karelerden biri yoksa VideoError. Seçim dec["main"]'e de
+    yazılır (rapor için; select_frames aynı kareyi ara açı karesi olarak tekrar almaz). dec: decode(keep_full=True)."""
+    if "error" in dec:
+        raise VideoError("Video açılamadı (desteklenmeyen biçim ya da bozuk dosya). MP4 ya da MOV yükleyin.")
+    recs = scan(pre, dec)
+    faces = [r for r in recs if r["yaw"] is not None]
+    if not faces:
+        raise VideoError("Videoda yüz bulunamadı. Yüzün kadrajın büyük kısmını kapladığı, iyi ışıklı bir video yükleyin.")
+    calm = {r["frame"] for r in faces if r["expr"] <= EXPR_MAX and r["sharpness"] >= SHARP_MIN}
+    chosen: dict = {}
+    fc = ([r for r in faces if r["frame"] in calm and abs(r["yaw"]) <= FRONT_YAW_MAX]
+          or [r for r in faces if abs(r["yaw"]) <= YAW_TOL_FRONT])
+    if not fc:
+        raise VideoError("Videoda kameraya düz bakılan bir an bulunamadı. Baş bir yandan öbür yana dönerken ortada "
+                         "kameraya düz bakmalı.")
+    chosen["front"] = _pick(fc, 0.0)
+    pitch0 = chosen["front"]["pitch"]
+    used = {chosen["front"]["frame"]}
+    for s, name in ((1, "right45"), (-1, "left45")):
+        side = [r for r in faces if r["yaw"] * s > 0 and r["frame"] not in used]
+        c = ([r for r in side if r["frame"] in calm and YAW_45_MIN <= abs(r["yaw"]) <= YAW_45_MAX
+              and abs(r["pitch"] - pitch0) <= PITCH_TOL]
+             or [r for r in side if abs(r["yaw"]) >= YAW_MIN_45])
+        if not c:
+            raise VideoError("Videoda baş iki yana da yeterince dönmüyor. Baş bir yanda profilden başlayıp kameraya "
+                             "düz bakarak öbür yanda profile kadar yavaşça dönmeli.")
+        chosen[name] = _pick(c, YAW_45)
+        used.add(chosen[name]["frame"])
+    for s, name in ((1, "right90"), (-1, "left90")):
+        r = _profile_frame(pre, recs, s, used)
+        if r is not None:
+            chosen[name] = r
+            used.add(r["frame"])
+
+    warnings = []
+    for name in ("right45", "left45"):
+        a = abs(chosen[name]["yaw"])
+        if abs(a - YAW_45) > 15:
+            warnings.append(f"Videoda {VIEW_TR[name]} görünüm için en uygun kare ~{a:.0f}° dönük (beklenen 45°).")
+    main = [chosen[n] for n in ("front", "right45", "left45")]
+    if min(r["sharpness"] for r in main) < SHARP_MIN:
+        warnings.append("Video kareleri bulanık; telefonu sabit tutup başı daha yavaş çevirin.")
+    if min(r["face_h"] for r in main) < FACE_MIN_FRAC:
+        warnings.append("Videoda yüz küçük; telefonu biraz yaklaştırın.")
+    if chosen["front"]["expr"] > EXPR_MAX:
+        warnings.append("Videoda ifade nötr değil (gülümseme ya da açık ağız); nötr ifade önerilir.")
+
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rot = {v: k for k, v in ROT_TR.items()}[dec.get("rotation", 0)]
+    full = dec.get("full") or {}
+    paths = {}
+    from backend.imio import imwrite
+    for name, r in chosen.items():
+        p = out_dir / f"{name}.jpg"
+        buf = full.get(r["frame"])
+        if buf is not None and rot is None:
+            p.write_bytes(buf)                       # çözülen kare olduğu gibi (yeniden sıkıştırma yok)
+        elif buf is not None:
+            imwrite(p, cv2.rotate(cv2.imdecode(np.frombuffer(buf, np.uint8), cv2.IMREAD_COLOR), rot),
+                    [cv2.IMWRITE_JPEG_QUALITY, FULL_JPEG_Q])
+        else:                                        # keep_full olmadan çözülmüş: taranan kare (uzun kenar FRAME_SIDE)
+            imwrite(p, cv2.cvtColor(r["image"], cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, FULL_JPEG_Q])
+        paths[name] = str(p)
+    dec.pop("full", None)                            # bellek: seçilmeyen tam kareler artık gereksiz
+    dec["main"] = [{"name": n, "frame": r["frame"], "time_s": r["time_s"],
+                    "yaw": None if r["yaw"] is None else round(r["yaw"], 1),
+                    "pitch": None if r["yaw"] is None else round(r["pitch"], 1),
+                    "sharpness": round(r["sharpness"], 1)} for n, r in chosen.items()]
+    return paths, warnings
+
+
 def select_frames(pre, src, views: dict) -> tuple[dict, dict]:
     """Videodan ara açı kareleri → {ad: ViewData} (kind="video", weight=VIDEO_WEIGHT) ve rapor bilgisi.
 
-    src: video yolu, start()'ın Future'ı ya da decode() sonucu. views: fotoğrafların ViewData'sı; ön görüş şart (odak
+    src: video yolu, start()'ın Future'ı ya da decode() sonucu. views: ön işlenmiş görüşler; ön görüş şart (odak
     ve eğim referansı). Kare bulunamazsa boş sözlük ve info["error"]."""
     t0 = time.perf_counter()
     dec = src.result() if isinstance(src, Future) else src if isinstance(src, dict) else decode(src)
     t_wait = time.perf_counter() - t0
     front = views.get("front")
     if "error" in dec or front is None or not front.lmk_ok:
-        info = {k: v for k, v in dec.items() if k != "frames"}
+        info = _info(dec)
         info.setdefault("error", "ön fotoğraf yok")
         return {}, info
     r45 = views.get("right45")
     right_sign = float(np.sign(r45.yaw)) if r45 is not None and r45.yaw is not None and abs(r45.yaw) > 10 else 1.0
-    cands, samples = analyze(pre, dec, right_sign, front.pitch)
-    info = {k: v for k, v in dec.items() if k != "frames"}
+    cands, samples = analyze(pre, dec, right_sign, front.pitch, skip={m["frame"] for m in dec.get("main", [])})
+    info = _info(dec)
     yaws = [s[1] for s in samples if s[1] is not None]
     info.update(samples=len(samples), faces=len(yaws),
                 yaw_range=[round(min(yaws), 1), round(max(yaws), 1)] if yaws else None)

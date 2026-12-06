@@ -3,8 +3,9 @@
     python -m backend.cli mock                      # out/mock/fit.npz (ortalama baş + sahte kameralar)
     python -m backend.cli data/test-biz/<kisi>      # uçtan uca → out/<kisi>/model.glb, tools.json, report.json
     python -m backend.cli data/test-biz/<kisi> --no-video   # klasörde video.* olsa da yalnız fotoğraflar
+    python -m backend.cli data/test-biz/<kisi> --video-only # yalnız video (sitedeki "Video" seçimi gibi)
 
-Klasördeki video.mp4 / .mov / .m4v / .webm sitedeki gibi kendiliğinden kullanılır (F13, bkz. video.py).
+Klasördeki video.mp4 / .mov / .m4v / .webm fotoğraflara ek olarak kendiliğinden kullanılır (F13, bkz. video.py).
 """
 from __future__ import annotations
 
@@ -101,6 +102,7 @@ def main(argv=None) -> int:
     ap.add_argument("target", help="'mock' ya da bir kişi klasörü (data/test-biz/<kisi>)")
     ap.add_argument("--out", default=None, help="çıktı klasörü (varsayılan out/<kisi>)")
     ap.add_argument("--no-video", action="store_true", help="klasördeki videoyu kullanma")
+    ap.add_argument("--video-only", action="store_true", help="fotoğrafları kullanma, model yalnız videodan")
     a = ap.parse_args(argv)
 
     if a.target == "mock":
@@ -121,8 +123,11 @@ def main(argv=None) -> int:
     def cb(step, progress, warning=None):
         print(f"[{progress * 100:3.0f}%] {step}" + (f"  uyarı: {warning}" if warning else ""), flush=True)
 
-    images = {k: str(v) for k, v in find_views(person).items()}
+    images = {} if a.video_only else {k: str(v) for k, v in find_views(person).items()}
     vid = None if a.no_video else find_video(person)
+    if a.video_only and vid is None:
+        print(f"video yok: {person}", file=sys.stderr)
+        return 2
     if vid:
         images["video"] = str(vid)
         print("video:", vid.name, flush=True)
@@ -137,6 +142,8 @@ def main(argv=None) -> int:
     if rep.get("video"):
         v = rep["video"]
         sel = [s.get("label") or s.get("name") for s in v.get("selected", [])]
+        if v.get("main"):
+            print("videodan ana görüş:", ", ".join(f"{m['name']} #{m['frame']} ({m['yaw']}°)" for m in v["main"]))
         print("videodan kare:", ", ".join(sel) if sel else v.get("error", "yok"))
     for f in rep["fallbacks"]:
         print("yedek:", f["step"], "→", f["used"], "|", f.get("error", ""))

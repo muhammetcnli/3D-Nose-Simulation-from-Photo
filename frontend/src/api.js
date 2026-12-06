@@ -11,8 +11,9 @@ async function asJson(res) {
   return body;
 }
 
-export async function createJob(files) {
+export async function createJob(files, mode) {
   const fd = new FormData();
+  if (mode) fd.append("mode", mode);
   for (const [name, file] of Object.entries(files)) if (file) fd.append(name, file, file.name);
   let res;
   try {

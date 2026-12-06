@@ -1,4 +1,7 @@
-"""Uçtan uca boru hattı: fotoğraflar → model.glb + tools.json + report.json (docs/ARCHITECTURE.md 5, 6).
+"""Uçtan uca boru hattı: fotoğraflar ya da yalnız video → model.glb + tools.json + report.json (docs/ARCHITECTURE.md 5, 6).
+
+images'ta fotoğraf yoksa ve "video" varsa ana görüşler videodan seçilir (video.extract_views); fotoğrafla birlikte
+gelen video yalnız ara açı kareleri verir.
 
     run(job_dir: str, images: dict[str, str], progress_cb) -> dict
     progress_cb(step: str, progress: float, warning: str | dict | None = None)
@@ -20,6 +23,8 @@ from __future__ import annotations
 
 import importlib
 import json
+import shutil
+import tempfile
 import time
 import traceback
 from pathlib import Path
@@ -234,38 +239,63 @@ def run(job_dir: str, images: dict[str, str], progress_cb) -> dict:
     # ---- 1) preprocess
     step("preprocess")
     photos = {k: v for k, v in images.items() if k != "video"}
+    # Yalnız video (fotoğraf yok): ana görüşler videodan seçilen karelerden (video.extract_views). Kareler geçici
+    # klasöre yazılır ve bu adımın sonunda silinir (yüklenen dosyalar gibi diskte kalmaz; doku views/*_full.jpg'den).
+    video_only = bool(images.get("video")) and not photos
+    frames_dir = None
     vjob = None
-    if images.get("video"):           # video çözme arka planda, fotoğrafların ön işlemesiyle paralel (bkz. video.py)
-        try:
+    try:
+        if video_only:
             from backend import video
-            vjob = video.start(images["video"])
-        except Exception as e:
-            vjob = e
-    pr = _preprocessor().run(photos)
-    if pr.fatal:
-        raise PipelineError(pr.fatal)
-    for w in pr.warnings:
-        warn(w)
-    # video (isteğe bağlı, F13): ara açılardan birkaç kare fit'e ek görüş olarak girer (bkz. video.py)
-    vinfo = None
-    if vjob is not None:
-        try:
-            if isinstance(vjob, Exception):
-                raise vjob
-            frames, vinfo = video.select_frames(_preprocessor(), vjob, pr.views)
-            pr.views.update(frames)
-            if vinfo.get("error") == "açılamadı":
-                warn("Video açılamadı (desteklenmeyen biçim ya da bozuk dosya); model yalnız fotoğraflardan kuruldu.")
-            elif not frames:
-                warn("Videoda kullanılabilir kare bulunamadı (yüz görünmüyor, baş yeterince dönmüyor ya da kareler "
-                     "bulanık); model yalnız fotoğraflardan kuruldu.")
-        except Exception as e:
-            vinfo = {"error": f"{type(e).__name__}: {e}"}
-            fallback("preprocess", e, "yalnız fotoğraflar", "Video işlenemedi; model yalnız fotoğraflardan kuruldu.")
-    paths = save_views(pr, job_dir)
-    for n, v in pr.views.items():
-        imwrite(job_dir / "views" / f"{n}.jpg", cv2.cvtColor(v.image, cv2.COLOR_RGB2BGR))
-    save_full_res(pr, job_dir)
+            dec = video.decode(images["video"], keep_full=True)
+            frames_dir = Path(tempfile.mkdtemp(prefix="nose_vframes_"))
+            try:
+                photos, vwarn = video.extract_views(_preprocessor(), dec, frames_dir)
+            except video.VideoError as e:
+                raise PipelineError(str(e)) from e
+            for w in vwarn:
+                warn(w)
+            vjob = dec
+            pr = _preprocessor().run(photos, video_f_rel=video.VIDEO_F_REL)
+        else:
+            if images.get("video"):   # video çözme arka planda, fotoğrafların ön işlemesiyle paralel (bkz. video.py)
+                try:
+                    from backend import video
+                    vjob = video.start(images["video"])
+                except Exception as e:
+                    vjob = e
+            pr = _preprocessor().run(photos)
+        if pr.fatal:
+            raise PipelineError(("Videodan seçilen karelerde sorun var. " if video_only else "") + pr.fatal)
+        for w in pr.warnings:
+            warn(w)
+        # ara açılardan birkaç video karesi fit'e ek görüş olarak girer (F13, bkz. video.py)
+        vinfo = None
+        only = "yalnız video karelerinden" if video_only else "yalnız fotoğraflardan"
+        if vjob is not None:
+            try:
+                if isinstance(vjob, Exception):
+                    raise vjob
+                frames, vinfo = video.select_frames(_preprocessor(), vjob, pr.views)
+                pr.views.update(frames)
+                if vinfo.get("error") == "açılamadı":
+                    warn(f"Video açılamadı (desteklenmeyen biçim ya da bozuk dosya); model {only} kuruldu.")
+                elif not frames and not video_only:
+                    warn("Videoda kullanılabilir kare bulunamadı (yüz görünmüyor, baş yeterince dönmüyor ya da kareler "
+                         "bulanık); model yalnız fotoğraflardan kuruldu.")
+            except Exception as e:
+                vinfo = {"error": f"{type(e).__name__}: {e}"}
+                fallback("preprocess", e, "ara açı kareleri olmadan",
+                         f"Video ara açı kareleri işlenemedi; model {only} kuruldu.")
+            if video_only:
+                vinfo["mode"] = "video"
+        paths = save_views(pr, job_dir)
+        for n, v in pr.views.items():
+            imwrite(job_dir / "views" / f"{n}.jpg", cv2.cvtColor(v.image, cv2.COLOR_RGB2BGR))
+        save_full_res(pr, job_dir)
+    finally:
+        if frames_dir is not None:
+            shutil.rmtree(frames_dir, ignore_errors=True)
 
     # ---- 2) fit
     step("fit")
@@ -295,7 +325,9 @@ def run(job_dir: str, images: dict[str, str], progress_cb) -> dict:
         res.vertices = vertices_flame
         fallback("nose", e, "vertices_flame", "Burun ince ayarı yapılamadı; FLAME burnu kullanıldı.")
     if nres is not None and not nres.silhouette_err_mm:
-        warn("Profil (90°) fotoğrafı olmadığı için burun profili yalnız 45° fotoğraflardan tahmin edildi.")
+        warn("Videoda profil (90°) karesi bulunamadığı için burun profili çapraz karelerden tahmin edildi; baş tam "
+             "profile kadar dönerse burun profili daha doğru çıkar." if video_only else
+             "Profil (90°) fotoğrafı olmadığı için burun profili yalnız 45° fotoğraflardan tahmin edildi.")
     save_fit(job_dir / "fit.npz", res, paths, vertices_flame=vertices_flame)
 
     # ---- 4–6) doku + GLB + tools.json: Eren'in export.run(job_dir) tek çağrısı (doku hatasında kendi içinde
